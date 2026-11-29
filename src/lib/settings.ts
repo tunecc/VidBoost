@@ -34,6 +34,11 @@ export type YTConfig = {
     bottomProgressHeight?: number;
 };
 
+export type BBConfig = {
+    showBottomProgress?: boolean;
+    bottomProgressHeight?: number;
+};
+
 export type YTSubtitlePositionAnchor = 'bottom' | 'top';
 
 export type YTSubtitlePosition = {
@@ -170,6 +175,7 @@ export type Settings = {
     bb_no_p2p: BilibiliNoP2pConfig;
     language: 'auto' | 'en' | 'zh';
     yt_config: YTConfig;
+    bb_config: BBConfig;
     yt_subtitle: YTSubtitleConfig;
     h5_config: H5Config;
     ui_state: UIState;
@@ -201,6 +207,7 @@ export const CONTENT_SETTINGS_KEYS = [
     'bb_no_p2p',
     'language',
     'yt_config',
+    'bb_config',
     'yt_subtitle',
     'yt_member_block'
 ] as const satisfies SettingsKey[];
@@ -265,6 +272,10 @@ export const DEFAULT_SETTINGS: Settings = {
         blockNativeSeek: true,
         alwaysUseOriginalAudio: false,
         showCdnCountry: false,
+        showBottomProgress: false,
+        bottomProgressHeight: 2
+    },
+    bb_config: {
         showBottomProgress: false,
         bottomProgressHeight: 2
     },
@@ -545,6 +556,7 @@ export function resolveSettings(source: Partial<Settings> = {}): Settings {
         ...DEFAULT_SETTINGS,
         ...source,
         yt_config: { ...DEFAULT_SETTINGS.yt_config, ...(source.yt_config ?? {}) },
+        bb_config: { ...DEFAULT_SETTINGS.bb_config, ...(source.bb_config ?? {}) },
         yt_subtitle: cloneYTSubtitleConfig(subtitleSource),
         h5_config: { ...DEFAULT_SETTINGS.h5_config, ...(source.h5_config ?? {}) },
         ui_state: { ...DEFAULT_SETTINGS.ui_state, ...(source.ui_state ?? {}) },

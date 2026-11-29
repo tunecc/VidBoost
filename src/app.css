@@ -552,6 +552,119 @@ body {
     box-shadow: 0 0 10px rgba(239, 68, 68, 0.2);
   }
 
+  /* Bilibili bottom progress preview: matches the real in-player bar color */
+  .settings-progress-fill.settings-progress-fill-bilibili {
+    background: linear-gradient(90deg, #00a1d6, #37b6e2);
+    box-shadow: 0 0 10px rgba(0, 161, 214, 0.2);
+  }
+
+  /* Bilibili / YouTube bottom-progress sliders: slim custom track + white
+     thumb, mirroring the preview above them. Chrome requires
+     appearance:none on the input itself before the pseudo-element rules
+     take effect, and the unfilled track must be restyled explicitly
+     (native accent-color rendering draws it near-black). */
+  .settings-range.settings-range-bilibili,
+  .settings-range.settings-range-youtube {
+    -webkit-appearance: none;
+    appearance: none;
+    background: transparent;
+  }
+
+  .settings-range.settings-range-bilibili::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(
+      90deg,
+      #00a1d6 0%,
+      #37b6e2 var(--vb-bb-range-fill, 32%),
+      rgba(15, 23, 42, 0.18) var(--vb-bb-range-fill, 32%)
+    );
+  }
+
+  .dark .settings-range.settings-range-bilibili::-webkit-slider-runnable-track {
+    background: linear-gradient(
+      90deg,
+      #00a1d6 0%,
+      #37b6e2 var(--vb-bb-range-fill, 32%),
+      rgba(255, 255, 255, 0.16) var(--vb-bb-range-fill, 32%)
+    );
+  }
+
+  .settings-range.settings-range-youtube::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(
+      90deg,
+      rgb(248, 113, 113) 0%,
+      rgb(239, 68, 68) var(--vb-yt-range-fill, 32%),
+      rgba(15, 23, 42, 0.18) var(--vb-yt-range-fill, 32%)
+    );
+  }
+
+  .dark .settings-range.settings-range-youtube::-webkit-slider-runnable-track {
+    background: linear-gradient(
+      90deg,
+      rgb(248, 113, 113) 0%,
+      rgb(239, 68, 68) var(--vb-yt-range-fill, 32%),
+      rgba(255, 255, 255, 0.16) var(--vb-yt-range-fill, 32%)
+    );
+  }
+
+  .settings-range.settings-range-bilibili::-webkit-slider-thumb,
+  .settings-range.settings-range-youtube::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    background: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.22);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.28);
+    margin-top: -5px;
+  }
+
+  .settings-range.settings-range-bilibili::-moz-range-track {
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.18);
+  }
+
+  .dark .settings-range.settings-range-bilibili::-moz-range-track {
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  .settings-range.settings-range-bilibili::-moz-range-progress {
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #00a1d6, #37b6e2);
+  }
+
+  .settings-range.settings-range-bilibili::-moz-range-thumb,
+  .settings-range.settings-range-youtube::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    background: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.22);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.28);
+  }
+
+  .settings-range.settings-range-youtube::-moz-range-track {
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.18);
+  }
+
+  .dark .settings-range.settings-range-youtube::-moz-range-track {
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  .settings-range.settings-range-youtube::-moz-range-progress {
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, rgb(248, 113, 113), rgb(239, 68, 68));
+  }
+
   /* Custom Scrollbar for inner content if needed */
   .custom-scrollbar::-webkit-scrollbar {
     width: 4px;

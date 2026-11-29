@@ -24,7 +24,8 @@ const EXPECTED_DEFERRED_MAPPINGS = new Map([
     ['youtubeCdnStatus', 'firefox-feature-youtube-cdn-status'],
     ['youtubeBottomProgress', 'firefox-feature-youtube-bottom-progress'],
     ['bilibiliSpaceBlocker', 'firefox-feature-bilibili-space-blocker'],
-    ['youtubeMemberBlocker', 'firefox-feature-youtube-member-blocker']
+    ['youtubeMemberBlocker', 'firefox-feature-youtube-member-blocker'],
+    ['bilibiliBottomProgress', 'firefox-feature-bilibili-bottom-progress']
 ]);
 
 function fail(message) {

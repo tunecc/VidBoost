@@ -11,6 +11,7 @@ import { BilibiliAutoSubtitle } from '../features/BilibiliAutoSubtitle';
 import { BilibiliAutoQuality } from '../features/BilibiliAutoQuality';
 import { YouTubeCdnStatus } from '../features/YouTubeCdnStatus';
 import { YouTubeBottomProgress } from '../features/YouTubeBottomProgress';
+import { BilibiliBottomProgress } from '../features/BilibiliBottomProgress';
 import { StatsSpeedConverter } from '../features/StatsSpeedConverter';
 import { YouTubeSubtitleOverlay } from '../features/YouTubeSubtitleOverlay';
 import { BilibiliThreadRipper } from '../features/BilibiliThreadRipper';
@@ -75,6 +76,7 @@ const bilibiliAutoSubtitle = new BilibiliAutoSubtitle();
 const bilibiliAutoQuality = new BilibiliAutoQuality();
 const youtubeCdnStatus = new YouTubeCdnStatus();
 const youtubeBottomProgress = createLazyFeature(() => new YouTubeBottomProgress());
+const bilibiliBottomProgress = createLazyFeature(() => new BilibiliBottomProgress());
 const statsSpeedConverter = new StatsSpeedConverter();
 const youtubeSubtitleOverlay = new YouTubeSubtitleOverlay();
 const bilibiliThreadRipper = new BilibiliThreadRipper();
@@ -110,7 +112,8 @@ const features = [
     youtubeBottomProgress,
     statsSpeedConverter,
     bilibiliAutoQuality,
-    bilibiliThreadRipper
+    bilibiliThreadRipper,
+    bilibiliBottomProgress
 ];
 
 const mountedState = new Array(features.length).fill(false);
@@ -425,6 +428,7 @@ function applyFromSettings(res: Partial<Settings>) {
         || settings.yt_subtitle.rememberNativeToggle === true;
     const ytCdnStatusOn = settings.yt_config.showCdnCountry === true;
     const ytBottomProgressOn = settings.yt_config.showBottomProgress === true;
+    const bbBottomProgressOn = settings.bb_config.showBottomProgress === true;
     const bbBlockSpaceOn = settings.bb_block_space !== false;
     const ytMemberBlockOn = settings.yt_member_block === true;
     const bbSubtitleOn = settings.bb_subtitle.enabled === true;
@@ -442,6 +446,7 @@ function applyFromSettings(res: Partial<Settings>) {
     bilibiliAutoQuality.updateSettings(settings);
     youtubeCdnStatus.updateSettings(settings);
     youtubeBottomProgress.updateSettings(settings);
+    bilibiliBottomProgress.updateSettings(settings);
     statsSpeedConverter.updateSettings(settings);
 
     setFeatureEnabled(0, settings.h5_enabled !== false);
@@ -460,6 +465,7 @@ function applyFromSettings(res: Partial<Settings>) {
     setFeatureEnabled(13, statsSpeedConverterOn);
     setFeatureEnabled(14, bbQualityOn);
     setFeatureEnabled(15, bbTrOn || bbNoP2pOn);
+    setFeatureEnabled(16, bbBottomProgressOn);
 
     // Push CDN config update (always, so page script gets latest node;
     // bb_cdn is normalized so thread-ripper / no-p2p wins the mutual exclusion)

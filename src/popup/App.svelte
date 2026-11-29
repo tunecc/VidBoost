@@ -138,6 +138,13 @@
   let bbQualityBlockedQns: string[] = [...DEFAULT_SETTINGS.bb_quality.blockedQns];
   let bbBlockSpace = DEFAULT_SETTINGS.bb_block_space;
 
+  // Bilibili Bottom Progress Config
+  let bbBottomProgressEnabled =
+    DEFAULT_SETTINGS.bb_config.showBottomProgress ?? false;
+  let bbBottomProgressHeight =
+    DEFAULT_SETTINGS.bb_config.bottomProgressHeight ?? 2;
+  let bbBottomProgressOpen = false;
+
   // YouTube Member Block Config
   let ytMemberBlock = DEFAULT_SETTINGS.yt_member_block;
   let ytMemberBlockMode: YTMemberBlockMode =
@@ -1344,6 +1351,16 @@
       }
       bbBlockSpace = res.bb_block_space;
 
+      if (res.bb_config) {
+        bbBottomProgressEnabled = res.bb_config.showBottomProgress ?? false;
+        bbBottomProgressHeight = clampNumber(
+          res.bb_config.bottomProgressHeight
+            ?? (DEFAULT_SETTINGS.bb_config.bottomProgressHeight ?? 2),
+          1,
+          20,
+        );
+      }
+
       ytMemberBlock = res.yt_member_block;
       ytMemberBlockMode = res.yt_member_block_mode;
       ytMemberBlocklist = res.yt_member_blocklist;
@@ -1460,6 +1477,10 @@
           blockedQns: bbQualityBlockedQns,
         },
         bb_block_space: bbBlockSpace,
+        bb_config: {
+          showBottomProgress: bbBottomProgressEnabled,
+          bottomProgressHeight: clampNumber(bbBottomProgressHeight, 1, 20),
+        },
         language: language,
         yt_config: {
           blockNativeSeek: ytBlockNative,
@@ -2120,7 +2141,11 @@
                     max="20"
                     step="1"
                     value={ytBottomProgressHeight}
-                    class="settings-range disabled:cursor-not-allowed disabled:opacity-50"
+                    style={`--vb-yt-range-fill: ${(
+                      ((ytBottomProgressHeight - 1) / 19) *
+                      100
+                    ).toFixed(1)}%`}
+                    class="settings-range settings-range-youtube disabled:cursor-not-allowed disabled:opacity-50"
                     disabled={!globalEnabled || !ytBottomProgressEnabled}
                     on:input={(event) =>
                       (ytBottomProgressHeight = clampNumber(
@@ -3341,6 +3366,79 @@
               >
             </div>
           </ToggleItem>
+
+          <!-- Bilibili Bottom Progress -->
+          <AccordionItem
+            title={t("bb_bottom_progress")}
+            desc={t("bb_bottom_progress_desc")}
+            iconColor="cyan"
+            density="main"
+            isOpen={bbBottomProgressOpen}
+            masterChecked={bbBottomProgressEnabled}
+            disabled={!globalEnabled}
+            onToggleOpen={() => (bbBottomProgressOpen = !bbBottomProgressOpen)}
+            onToggleMaster={() =>
+              globalEnabled &&
+              (bbBottomProgressEnabled = !bbBottomProgressEnabled)}
+          >
+            <div
+              slot="icon"
+              class="w-full h-full flex items-center justify-center"
+            >
+              <svg
+                class="w-4 h-4"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M5 3v18M5 12h14m0 0-3-3m3 3-3 3"
+                />
+              </svg>
+            </div>
+            <div slot="content" class="space-y-2">
+              <div class="settings-panel">
+                <label class="settings-field settings-field-wide block">
+                  <div class="setting-line">
+                    <span class="setting-label">{t("bb_bottom_progress_height")}</span>
+                    <span class="setting-value">{bbBottomProgressHeight}px</span>
+                  </div>
+                  <div class="settings-progress-preview mt-2">
+                    <div class="settings-progress-frame">
+                      <div
+                        class="settings-progress-track"
+                        style={`height: ${bbBottomProgressHeight}px`}
+                      >
+                        <div class="settings-progress-fill settings-progress-fill-bilibili"></div>
+                      </div>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min="1"
+                    max="20"
+                    step="1"
+                    value={bbBottomProgressHeight}
+                    style={`--vb-bb-range-fill: ${(
+                      ((bbBottomProgressHeight - 1) / 19) *
+                      100
+                    ).toFixed(1)}%`}
+                    class="settings-range settings-range-bilibili disabled:cursor-not-allowed disabled:opacity-50"
+                    disabled={!globalEnabled || !bbBottomProgressEnabled}
+                    on:input={(event) =>
+                      (bbBottomProgressHeight = clampNumber(
+                        readInputNumber(event, bbBottomProgressHeight),
+                        1,
+                        20,
+                      ))}
+                  />
+                </label>
+              </div>
+            </div>
+          </AccordionItem>
 
           <!-- CDN Switcher -->
           <AccordionItem

@@ -32,7 +32,8 @@ export default defineConfig({
                 'firefox-feature-youtube-cdn-status': path.resolve(__dirname, 'src/features/YouTubeCdnStatus.ts'),
                 'firefox-feature-youtube-bottom-progress': path.resolve(__dirname, 'src/features/YouTubeBottomProgress.ts'),
                 'firefox-feature-bilibili-space-blocker': path.resolve(__dirname, 'src/features/BilibiliSpaceBlocker.ts'),
-                'firefox-feature-youtube-member-blocker': path.resolve(__dirname, 'src/features/YouTubeMemberBlocker.ts')
+                'firefox-feature-youtube-member-blocker': path.resolve(__dirname, 'src/features/YouTubeMemberBlocker.ts'),
+                'firefox-feature-bilibili-bottom-progress': path.resolve(__dirname, 'src/features/BilibiliBottomProgress.ts')
             },
             formats: ['es'],
             fileName: (_format, entryName) => `assets/${entryName}.js`
