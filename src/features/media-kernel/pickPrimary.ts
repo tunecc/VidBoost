@@ -27,7 +27,14 @@ export function pickPrimaryVideo(
 ): PrimaryVideoCandidate | null {
   if (!candidates.length) return null;
   const visible = candidates.filter((c) => c.visible && !c.ended);
-  const pool = visible.length > 0 ? visible : candidates.filter((c) => !c.ended);
+  if (visible.length > 0) return poolBest(visible);
+  // Ended videos stay controllable (users press keys after playback ends);
+  // prefer them over nothing, and prefer any live one over an ended one.
+  const live = candidates.filter((c) => !c.ended);
+  return poolBest(live.length > 0 ? live : candidates);
+}
+
+function poolBest(pool: PrimaryVideoCandidate[]): PrimaryVideoCandidate | null {
   if (!pool.length) return null;
   return pool.reduce((best, cur) => (score(cur) > score(best) ? cur : best));
 }

@@ -24,6 +24,10 @@ type H5Config = {
     compatMode?: H5CompatMode;
 };
 
+function formatRate(rate: number): string {
+    return `${Number.isInteger(rate) ? rate : parseFloat(rate.toFixed(2))}x`;
+}
+
 export class H5Enhancer implements Feature {
     private input = InputManager.getInstance();
     private videoCtrl = VideoController.getInstance();
@@ -172,8 +176,17 @@ export class H5Enhancer implements Feature {
             this.videoCtrl.setSpeed(rate);
             return;
         }
-        void this.bridge.setPlaybackRate(rate).then((ok) => {
-            if (!ok) this.videoCtrl.setSpeed(rate);
+        void this.bridge.setPlaybackRate(rate).then((applied) => {
+            if (applied === null) {
+                this.videoCtrl.setSpeed(rate);
+                return;
+            }
+            // Proxy-video menu path may snap to an official tier — surface
+            // what actually took effect instead of the requested value.
+            if (Math.abs(applied - rate) > 0.001) {
+                this.lastAppliedRate = applied;
+                this.showFeedback(formatRate(applied));
+            }
         });
     }
 

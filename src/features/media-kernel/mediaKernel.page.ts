@@ -22,6 +22,69 @@ import { RateController } from './rateController';
 
 const DEFAULT_MAX_RATE = 16;
 
+/**
+ * Xiaohongshu's WebCodecs decode path renders through a
+ * MediaStreamTrackGenerator proxy element that ignores playbackRate writes,
+ * capping speed control at the native menu tiers (≤2x). The site's own codec
+ * capability check honors `localStorage._closeWebCodecs = "1"`, which falls
+ * back to a standard video element where direct rate writes work up to 16x.
+ */
+const XHS_HOSTNAME_SUFFIX = 'xiaohongshu.com';
+
+function isXiaohongshuHost(): boolean {
+  try {
+    const hostname = window.location.hostname;
+    return hostname === XHS_HOSTNAME_SUFFIX || hostname.endsWith(`.${XHS_HOSTNAME_SUFFIX}`);
+  } catch {
+    return false;
+  }
+}
+
+function writeXhsStandardPlaybackFlag(): void {
+  if (!isXiaohongshuHost()) return;
+  try {
+    window.localStorage.setItem('_closeWebCodecs', '1');
+  } catch {
+    // Storage access can throw (private mode, sandboxing) — the proxy-path
+    // native menu fallback still covers speed control there.
+  }
+}
+
+const XHS_RATE_MENU_SELECTOR = 'xg-playbackrate, .xgplayer-playbackrate';
+const XHS_RATE_MENU_LABEL_SELECTOR = '.name.playback-name, .playback-name';
+const XHS_RATE_TIER_EPSILON = 0.001;
+
+function formatRateLabel(rate: number): string {
+  return `${Number.isInteger(rate) ? rate : parseFloat(rate.toFixed(2))}x`;
+}
+
+/**
+ * Keep the site's native rate menu honest with VidBoost-applied speeds: its
+ * label only tracks the official tiers (0.5-2x), so a direct-written 3x
+ * leaves a stale "2x" until the rate lands on a tier again. Sync the label
+ * to the applied rate, and highlight a tier li only on an exact tier match —
+ * non-tier rates deliberately highlight nothing.
+ */
+function syncXhsRateMenuDisplay(video: HTMLVideoElement, applied: number): void {
+  if (!isXiaohongshuHost()) return;
+  try {
+    const scope = video.closest('.xgplayer') ?? document;
+    const menu = scope.querySelector(XHS_RATE_MENU_SELECTOR);
+    if (!menu) return;
+
+    const label = menu.querySelector(XHS_RATE_MENU_LABEL_SELECTOR);
+    if (label) {
+      label.textContent = formatRateLabel(applied);
+    }
+    menu.querySelectorAll('li[cname]').forEach((item) => {
+      const tier = Number(item.getAttribute('cname'));
+      item.classList.toggle('selected', Number.isFinite(tier) && Math.abs(tier - applied) < XHS_RATE_TIER_EPSILON);
+    });
+  } catch {
+    // Menu UI sync is cosmetic — never fail the rate set.
+  }
+}
+
 function postToIsolated(msg: ReturnType<typeof buildPageMessage>): void {
   try {
     const origin =
@@ -78,6 +141,10 @@ function readDeltaSec(payload: Record<string, unknown> | undefined): number | nu
   const BOOT = '__VB_MEDIA_KERNEL__';
   if (g[BOOT]) return;
   g[BOOT] = true;
+
+  // Must land before the site's player chunks evaluate so the codec
+  // capability check sees the flag on this page load.
+  writeXhsStandardPlaybackFlag();
 
   const registry = new MediaRegistry();
   const rateController = new RateController();
@@ -241,15 +308,16 @@ function readDeltaSec(payload: Record<string, unknown> | undefined): number | nu
           return;
         }
 
-        const ok = rateController.setPlaybackRate(primary, rate);
-        if (ok) {
-          escalator.onUserSetRate(rate);
+        const applied = rateController.setPlaybackRate(primary, rate);
+        if (applied !== null) {
+          escalator.onUserSetRate(applied);
+          syncXhsRateMenuDisplay(primary, applied);
         }
         postToIsolated(
           buildPageMessage('ack', reqId, {
-            ok,
-            reason: ok ? undefined : 'set-failed',
-            rate: ok ? rateController.getNativeRate(primary) : undefined
+            ok: applied !== null,
+            reason: applied === null ? 'set-failed' : undefined,
+            rate: applied ?? undefined
           })
         );
         return;

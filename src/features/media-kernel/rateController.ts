@@ -7,6 +7,10 @@ import {
   DEFAULT_STICKY_MS,
   shouldReconcileRate
 } from './stickyPolicy';
+import {
+  applyRateViaXgplayerMenu,
+  isWebCodecsProxyVideo
+} from './xgplayerProxy';
 
 const DEFAULT_MAX_RATE = 16;
 const MIN_RATE = 0.0625;
@@ -162,23 +166,36 @@ export class RateController {
     this.scheduleTick();
   }
 
-  setPlaybackRate(video: HTMLVideoElement, rate: number): boolean {
-    if (!this.canControlRate()) return false;
+  /**
+   * Apply a rate to `video` and return the actually applied rate, or null on
+   * failure. WebCodecs proxy videos (xgplayer `usewcs="1"`) ignore direct
+   * writes, so the rate goes through the player's native menu and may land
+   * on a snapped official tier.
+   */
+  setPlaybackRate(video: HTMLVideoElement, rate: number): number | null {
+    if (!this.canControlRate()) return null;
     if (!video || typeof HTMLVideoElement === 'undefined' || !(video instanceof HTMLVideoElement)) {
-      return false;
+      return null;
     }
-    if (!this.playbackRateDesc?.set) return false;
 
     const clamped = clampRate(rate, this.maxRate);
     try {
       this.applyingDepth += 1;
-      try {
-        this.defaultPlaybackRateDesc?.set?.call(video, clamped);
-      } catch {
-        // defaultPlaybackRate is best-effort
+      let applied: number | null = null;
+      if (isWebCodecsProxyVideo(video)) {
+        applied = applyRateViaXgplayerMenu(video, clamped);
       }
-      this.playbackRateDesc.set.call(video, clamped);
-      this.targetRate = clamped;
+      if (applied === null) {
+        if (!this.playbackRateDesc?.set) return null;
+        try {
+          this.defaultPlaybackRateDesc?.set?.call(video, clamped);
+        } catch {
+          // defaultPlaybackRate is best-effort
+        }
+        this.playbackRateDesc.set.call(video, clamped);
+        applied = clamped;
+      }
+      this.targetRate = applied;
       this.activeVideo = video;
       this.reconcileCount = 0;
 
@@ -190,13 +207,13 @@ export class RateController {
         this.stickyUntil = Date.now() + this.stickyMs;
       } else {
         this.clearSticky();
-        return true;
+        return applied;
       }
 
       this.scheduleTick();
-      return true;
+      return applied;
     } catch {
-      return false;
+      return null;
     } finally {
       this.applyingDepth -= 1;
     }
@@ -311,6 +328,8 @@ export class RateController {
 
   private reconcileVideo(video: HTMLVideoElement): void {
     if (!this.canControlRate()) return;
+    // Proxy elements ignore direct writes; reconciling would spin with no effect.
+    if (isWebCodecsProxyVideo(video)) return;
     if (!this.playbackRateDesc?.set) return;
 
     const actual = this.getNativeRate(video);

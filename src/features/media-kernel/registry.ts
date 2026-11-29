@@ -77,10 +77,11 @@ export class MediaRegistry {
       window.addEventListener('loadedmetadata', this.onMediaEvent, true);
     }
 
-    if (typeof document !== 'undefined' && document.documentElement) {
+    if (typeof document !== 'undefined' && document) {
       try {
         this.mutationObserver = new MutationObserver(this.onMutation);
-        this.mutationObserver.observe(document.documentElement, {
+        // documentElement can be null at document_start — observe `document`.
+        this.mutationObserver.observe(document, {
           childList: true,
           subtree: true
         });

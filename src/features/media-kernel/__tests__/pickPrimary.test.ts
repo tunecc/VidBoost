@@ -31,4 +31,15 @@ describe('pickPrimaryVideo', () => {
     const visible = v({ id: 'v', width: 640, height: 360, visible: true, paused: false });
     assert.equal(pickPrimaryVideo([hidden, visible])?.id, 'v');
   });
+
+  it('prefers live candidates over an ended one', () => {
+    const ended = v({ id: 'e', width: 1280, height: 720, paused: true, ended: true });
+    const live = v({ id: 'l', width: 320, height: 180, paused: true });
+    assert.equal(pickPrimaryVideo([ended, live])?.id, 'l');
+  });
+
+  it('keeps an ended video controllable when nothing else exists', () => {
+    const ended = v({ id: 'e', width: 1280, height: 720, paused: true, ended: true });
+    assert.equal(pickPrimaryVideo([ended])?.id, 'e');
+  });
 });

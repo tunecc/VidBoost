@@ -184,9 +184,18 @@ export class MediaBridge {
     );
   }
 
-  async setPlaybackRate(rate: number): Promise<boolean> {
+  /**
+   * Returns the actually applied rate, or null when the command failed.
+   * The kernel reports the effective value: proxy videos applied through the
+   * native menu may land on a snapped official tier.
+   */
+  async setPlaybackRate(rate: number): Promise<number | null> {
     const res = await this.request('setPlaybackRate', { rate }, COMMAND_TIMEOUT_MS);
-    return Boolean(res && res.ok === true);
+    if (!res || res.ok !== true) return null;
+    const applied = res.rate;
+    return typeof applied === 'number' && Number.isFinite(applied) && applied > 0
+      ? applied
+      : rate;
   }
 
   async seek(deltaSec: number): Promise<boolean> {

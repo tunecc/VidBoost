@@ -37,8 +37,11 @@ export class ObserverManager {
 
     observe(params: ObserveParams): MutationObserver {
         this.disconnect(params.scope, params.name);
+        // At document_start, documentElement/body can still be null; observing
+        // `document` itself keeps the watcher alive until the tree appears.
+        const target = params.target ?? document;
         const observer = new MutationObserver(params.callback);
-        observer.observe(params.target, params.options);
+        observer.observe(target, params.options);
         const managed: ManagedObserver = {
             scope: params.scope,
             name: params.name,
