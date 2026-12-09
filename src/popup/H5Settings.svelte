@@ -25,6 +25,9 @@
     let restoreSpeed = 1.0;
     let seekForward = 5;
     let seekRewind = 3;
+    let spacePlaybackEnabled = false;
+    let savedSpacePlaybackEnabled = false;
+    let storedConfig: Settings["h5_config"] = {};
     let zxcControlsEnabled = true;
     let compatMode: H5CompatMode = "compat";
     let loaded = false;
@@ -55,6 +58,7 @@
     onMount(() => {
         getSettings(["h5_config"]).then((res) => {
             const conf = res.h5_config || {};
+            storedConfig = conf;
             speedStep = conf.speedStep ?? DEFAULT_SETTINGS.h5_config.speedStep!;
             maxSpeed = conf.maxSpeed ?? DEFAULT_SETTINGS.h5_config.maxSpeed!;
             restoreSpeed =
@@ -63,6 +67,8 @@
                 conf.seekForward ?? DEFAULT_SETTINGS.h5_config.seekForward!;
             seekRewind =
                 conf.seekRewind ?? DEFAULT_SETTINGS.h5_config.seekRewind!;
+            spacePlaybackEnabled = conf.spacePlaybackEnabled === true;
+            savedSpacePlaybackEnabled = spacePlaybackEnabled;
             zxcControlsEnabled =
                 conf.zxcControlsEnabled ??
                 DEFAULT_SETTINGS.h5_config.zxcControlsEnabled!;
@@ -81,23 +87,32 @@
         if (loaded && hasStorageApi("local")) {
             pendingSettings = {
                 h5_config: {
+                    ...storedConfig,
                     speedStep,
                     maxSpeed,
                     restoreSpeed,
                     seekForward,
                     seekRewind,
+                    spacePlaybackEnabled,
                     zxcControlsEnabled,
                     compatMode,
                 },
             };
             if (saveTimer) clearTimeout(saveTimer);
-            saveTimer = window.setTimeout(() => {
-                saveTimer = null;
-                if (pendingSettings) {
-                    setSettings(pendingSettings);
-                    pendingSettings = null;
-                }
-            }, SAVE_DEBOUNCE_MS);
+            if (spacePlaybackEnabled !== savedSpacePlaybackEnabled) {
+                savedSpacePlaybackEnabled = spacePlaybackEnabled;
+                flushSettings();
+            } else {
+                saveTimer = window.setTimeout(flushSettings, SAVE_DEBOUNCE_MS);
+            }
+        }
+    }
+
+    function flushSettings() {
+        saveTimer = null;
+        if (pendingSettings) {
+            setSettings(pendingSettings);
+            pendingSettings = null;
         }
     }
 
@@ -576,6 +591,15 @@
                 </h3>
             </div>
             <div class="glass-panel rounded-xl overflow-hidden p-3 space-y-2">
+                <ToggleItem
+                    title={t("h5_space_toggle")}
+                    desc={t("h5_space_desc")}
+                    checked={spacePlaybackEnabled}
+                    disabled={!loaded}
+                    iconColor="blue"
+                    compact={true}
+                    onClick={() => (spacePlaybackEnabled = !spacePlaybackEnabled)}
+                />
                 <ToggleItem
                     title={t("h5_zxc_toggle")}
                     desc={t("h5_zxc_toggle_desc")}

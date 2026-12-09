@@ -1,6 +1,8 @@
 import { InputManager } from '../lib/InputManager';
 import { MediaBridge } from '../lib/MediaBridge';
 import { VideoController } from '../lib/VideoController';
+import { i18n, type I18nLang } from '../lib/i18n';
+import { eventTargetsGenericInteractive } from '../lib/pointerTargets';
 import { OSD } from '../lib/OSD';
 import { getPlaybackRateConfigForHost, isSiteHost } from '../lib/siteProfiles';
 import { DEFAULT_SETTINGS, type Settings } from '../lib/settings';
@@ -20,6 +22,7 @@ type H5Config = {
     restoreSpeed: number;
     seekForward: number;
     seekRewind: number;
+    spacePlaybackEnabled: boolean;
     zxcControlsEnabled: boolean;
     compatMode?: H5CompatMode;
 };
@@ -34,6 +37,10 @@ export class H5Enhancer implements Feature {
     private osd = OSD.getInstance();
     private bridge = MediaBridge.getInstance();
     private enabled = false;
+    private spaceHeld = false;
+    private restorePauseIcon?: () => void;
+    private feedbackVersion = 0;
+    private language: I18nLang = 'auto';
     private douyinStickyAbove = 3;
     private compatMode: H5CompatMode = 'compat';
     /** Last rate we intentionally applied; null until first applySpeed. */
@@ -46,6 +53,7 @@ export class H5Enhancer implements Feature {
         restoreSpeed: 1.0,
         seekForward: 5,
         seekRewind: 3,
+        spacePlaybackEnabled: false,
         zxcControlsEnabled: true,
         compatMode: 'compat'
     };
@@ -62,7 +70,7 @@ export class H5Enhancer implements Feature {
         'h5-speed-1', 'h5-speed-2', 'h5-speed-3',
         'h5-speed-4', 'h5-speed-5', 'h5-speed-6',
         'h5-speed-up', 'h5-speed-down', 'h5-speed-reset',
-        'h5-fullscreen', 'h5-seek-forward', 'h5-seek-back'
+        'h5-space-down', 'h5-space-up', 'h5-fullscreen', 'h5-seek-forward', 'h5-seek-back'
     ];
 
     mount() {
@@ -74,6 +82,9 @@ export class H5Enhancer implements Feature {
 
     unmount() {
         this.enabled = false;
+        this.restorePauseIcon?.();
+        this.spaceHeld = false;
+        this.feedbackVersion++;
         this.listenerIds.forEach(id => this.input.off(id));
         if (this.seekResetTimer) {
             clearTimeout(this.seekResetTimer);
@@ -86,11 +97,18 @@ export class H5Enhancer implements Feature {
 
     updateSettings(settings: unknown) {
         const payload = settings as Partial<Settings> | null;
+        this.language = payload?.language ?? 'auto';
         this.updateLocalConfig(payload?.h5_config ?? DEFAULT_SETTINGS.h5_config);
     }
 
     private updateLocalConfig(newConf: Partial<H5Config> & { compatMode?: unknown }) {
         this.config = { ...this.config, ...newConf };
+        this.config.spacePlaybackEnabled = newConf.spacePlaybackEnabled === true;
+        if (!this.config.spacePlaybackEnabled) {
+            this.restorePauseIcon?.();
+            this.spaceHeld = false;
+            this.feedbackVersion++;
+        }
         this.compatMode = normalizeH5CompatMode(
             newConf.compatMode ?? this.config.compatMode ?? this.compatMode
         );
@@ -142,6 +160,7 @@ export class H5Enhancer implements Feature {
     }
 
     private showFeedback(text: string) {
+        this.feedbackVersion++;
         const v = this.videoCtrl.video;
         this.osd.show(text, v || undefined);
     }
@@ -243,7 +262,59 @@ export class H5Enhancer implements Feature {
         return true;
     }
 
+    private hideBilibiliPauseIcon(video: HTMLVideoElement) {
+        if (!isSiteHost('bilibili') || !video.closest('.bpx-player-container')) return;
+        // Bilibili displays this icon in response to pause(), even without a native shortcut.
+        const style = document.createElement('style');
+        style.textContent = '.bpx-player-container:has(video[data-vb-space-paused]) .bpx-player-state-play { display: none !important; }';
+        video.setAttribute('data-vb-space-paused', '');
+        document.documentElement.append(style);
+        const restore = () => {
+            video.removeAttribute('data-vb-space-paused');
+            style.remove();
+            video.removeEventListener('play', restore);
+            video.removeEventListener('emptied', restore);
+            this.restorePauseIcon = undefined;
+        };
+        this.restorePauseIcon = restore;
+        video.addEventListener('play', restore);
+        video.addEventListener('emptied', restore);
+    }
+
+    private handleSpaceDown(event: KeyboardEvent): boolean {
+        if (!this.config.spacePlaybackEnabled || !this.enabled || event.code !== 'Space') return false;
+        if (event.repeat) return this.spaceHeld;
+        this.spaceHeld = false;
+        if (event.isComposing || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return false;
+
+        const video = this.videoCtrl.video;
+        if (!video || (event.composedPath()[0] !== video && eventTargetsGenericInteractive(event))) return false;
+
+        this.spaceHeld = true;
+        const version = ++this.feedbackVersion;
+        const shouldPlay = video.paused;
+        if (!shouldPlay) {
+            this.restorePauseIcon?.();
+            this.hideBilibiliPauseIcon(video);
+        }
+        void this.videoCtrl.togglePlay(video).then(changed => {
+            if (!changed || version !== this.feedbackVersion || video !== this.videoCtrl.video) return;
+            if (video.paused === shouldPlay) return;
+            const label = i18n(shouldPlay ? 'h5_playing' : 'h5_paused', this.language);
+            this.osd.show(label, video, 2000);
+        });
+        return true;
+    }
+
     private registerShortcuts() {
+        this.input.on('keydown', 'h5-space-down', e => this.handleSpaceDown(e as KeyboardEvent), { priority: 100 });
+        // Some players toggle on release. Consume only the release of a press we handled.
+        this.input.on('keyup', 'h5-space-up', e => {
+            if ((e as KeyboardEvent).code !== 'Space' || !this.spaceHeld) return false;
+            this.spaceHeld = false;
+            return true;
+        }, { priority: 100 });
+
         // --- Number Keys (1-6) ---
         [1, 2, 3, 4, 5, 6].forEach(num => {
             this.input.on('keydown', `h5-speed-${num}`, (e) => {

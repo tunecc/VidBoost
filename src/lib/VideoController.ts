@@ -195,11 +195,19 @@ export class VideoController {
         return null;
     }
 
-    public togglePlay() {
-        const v = this.video;
-        if (!v) return;
-        if (v.paused) this.swallowPromise(v.play());
-        else v.pause();
+    public async togglePlay(video = this.video): Promise<boolean> {
+        if (!video) return false;
+        if (!video.paused) {
+            video.pause();
+            return video.paused;
+        }
+        try {
+            await video.play();
+            return !video.paused;
+        } catch {
+            // A blocked or superseded play request must not announce playback.
+            return false;
+        }
     }
 
     public setSpeed(rate: number) {

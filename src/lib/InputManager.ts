@@ -7,7 +7,7 @@
 import { VideoController } from './VideoController';
 
 type InputAction = (e: Event) => boolean | void;
-type InputEventType = 'keydown' | 'mousedown' | 'click' | 'dblclick';
+type InputEventType = 'keydown' | 'keyup' | 'mousedown' | 'click' | 'dblclick';
 
 interface ActionListener {
     id: string;
@@ -20,6 +20,7 @@ export class InputManager {
     private static instance: InputManager;
     private listeners: Record<InputEventType, ActionListener[]> = {
         'keydown': [],
+        'keyup': [],
         'mousedown': [],
         'click': [],
         'dblclick': []
@@ -50,14 +51,14 @@ export class InputManager {
         });
 
         // Bind core events
-        const eventTypes: InputEventType[] = ['keydown', 'mousedown', 'click', 'dblclick'];
+        const eventTypes: InputEventType[] = ['keydown', 'keyup', 'mousedown', 'click', 'dblclick'];
         eventTypes.forEach(eventType => {
             window.addEventListener(eventType, this.handleEvent.bind(this), { capture: true, passive: false });
         });
     }
 
     private isSupportedEventType(type: string): type is InputEventType {
-        return type === 'keydown' || type === 'mousedown' || type === 'click' || type === 'dblclick';
+        return type === 'keydown' || type === 'keyup' || type === 'mousedown' || type === 'click' || type === 'dblclick';
     }
 
 
@@ -129,7 +130,7 @@ export class InputManager {
         // For pointer events, skip handling until a video is present.
         // For keydown, do not hard-block here; feature handlers can still
         // decide based on current host/video availability.
-        if (type !== 'keydown' && !this.refreshVideoPresence()) return;
+        if (type !== 'keydown' && type !== 'keyup' && !this.refreshVideoPresence()) return;
         if (type === 'keydown') this.refreshVideoPresence();
 
         // Check for Shadow DOM target using composedPath

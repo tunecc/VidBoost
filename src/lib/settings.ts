@@ -20,6 +20,7 @@ export type H5Config = {
     restoreSpeed?: number;
     seekForward?: number;
     seekRewind?: number;
+    spacePlaybackEnabled?: boolean;
     zxcControlsEnabled?: boolean;
     blockNumKeys?: boolean;
     /** safe=isolated only; compat=MAIN sticky; strict=MAIN strong sticky */
@@ -310,6 +311,7 @@ export const DEFAULT_SETTINGS: Settings = {
         restoreSpeed: 1.0,
         seekForward: 5,
         seekRewind: 3,
+        spacePlaybackEnabled: false,
         zxcControlsEnabled: true,
         compatMode: 'compat'
     },
