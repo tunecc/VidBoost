@@ -179,7 +179,7 @@
 
     <!-- Content -->
     <div
-        class="flex-1 overflow-y-auto px-4 pb-4 space-y-5 no-scrollbar relative z-10"
+        class="flex-1 overflow-y-auto px-4 pb-4 space-y-4 no-scrollbar relative z-10"
     >
         <!-- Speed Controls -->
         <section class="space-y-2">
@@ -195,7 +195,7 @@
             <div class="glass-panel rounded-xl overflow-hidden">
                 <!-- Step Interval -->
                 <div
-                    class="p-3 flex items-center justify-between border-b border-black/5 dark:border-white/5 last:border-0 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+                    class="px-3 py-1.5 flex items-center justify-between border-b border-black/5 dark:border-white/5 last:border-0 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
                 >
                     <div>
                         <span
@@ -279,7 +279,7 @@
 
                 <!-- Max Speed -->
                 <div
-                    class="p-3 flex items-center justify-between hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+                    class="px-3 py-1.5 flex items-center justify-between hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
                 >
                     <span
                         class="text-sm font-medium text-gray-800 dark:text-white/90"
@@ -371,7 +371,7 @@
             <div class="glass-panel rounded-xl overflow-hidden">
                 <!-- Forward -->
                 <div
-                    class="p-3 flex items-center justify-between border-b border-black/5 dark:border-white/5 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+                    class="px-3 py-1.5 flex items-center justify-between border-b border-black/5 dark:border-white/5 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
                 >
                     <span
                         class="text-sm font-medium text-gray-800 dark:text-white/90"
@@ -448,7 +448,7 @@
 
                 <!-- Rewind -->
                 <div
-                    class="p-3 flex items-center justify-between hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+                    class="px-3 py-1.5 flex items-center justify-between hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
                 >
                     <span
                         class="text-sm font-medium text-gray-800 dark:text-white/90"

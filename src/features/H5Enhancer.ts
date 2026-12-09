@@ -301,7 +301,7 @@ export class H5Enhancer implements Feature {
             if (!changed || version !== this.feedbackVersion || video !== this.videoCtrl.video) return;
             if (video.paused === shouldPlay) return;
             const label = i18n(shouldPlay ? 'h5_playing' : 'h5_paused', this.language);
-            this.osd.show(label, video, 2000);
+            this.osd.show(label, video, 1500);
         });
         return true;
     }

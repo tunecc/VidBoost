@@ -49,17 +49,17 @@ it('leaves Space to the page by default, including upgrades', () => {
     expect(video.pause).not.toHaveBeenCalled();
 });
 
-it('consumes a complete press once and shows the successful state for two seconds', async () => {
+it('consumes a complete press once and shows the successful state for 1.5 seconds', async () => {
     settings(true);
     expect(key('keydown')).toBe(true);
     expect(key('keydown', document.body, { repeat: true })).toBe(true);
     expect(key('keyup')).toBe(true);
-    await vi.waitFor(() => expect(OSD.getInstance().show).toHaveBeenCalledWith('已暂停', video, 2000));
+    await vi.waitFor(() => expect(OSD.getInstance().show).toHaveBeenCalledWith('已暂停', video, 1500));
     expect(video.pause).toHaveBeenCalledTimes(1);
     expect(video.play).not.toHaveBeenCalled();
     key('keydown');
     key('keyup');
-    await vi.waitFor(() => expect(OSD.getInstance().show).toHaveBeenLastCalledWith('已播放', video, 2000));
+    await vi.waitFor(() => expect(OSD.getInstance().show).toHaveBeenLastCalledWith('已播放', video, 1500));
 });
 
 it('leaves text entry, focused buttons, composing, modified keys and missing video alone', () => {
@@ -97,7 +97,7 @@ it('keeps the newest pause feedback when an earlier play request finishes late',
     key('keydown');
     key('keyup');
     finishPlay();
-    await vi.waitFor(() => expect(OSD.getInstance().show).toHaveBeenCalledWith('已暂停', video, 2000));
+    await vi.waitFor(() => expect(OSD.getInstance().show).toHaveBeenCalledWith('已暂停', video, 1500));
     expect(OSD.getInstance().show).toHaveBeenCalledTimes(1);
 });
 
