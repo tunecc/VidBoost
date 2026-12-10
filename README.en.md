@@ -1,6 +1,10 @@
 # VidBoost
 
 <p align="center">
+  <img src="./assets/vidboost-logo.webp" width="112" alt="VidBoost" />
+</p>
+
+<p align="center">
   <a href="./README.md">简体中文</a> | <strong>English</strong>
 </p>
 
@@ -28,7 +32,7 @@
   </a>
 </p>
 
-VidBoost brings the video features I find useful from separate scripts and extensions into one browser extension.
+Watch videos your way, even when you switch sites.
 
 ## Installation
 
@@ -41,10 +45,12 @@ VidBoost brings the video features I find useful from separate scripts and exten
 
 ## Preview
 
+The previews show every feature switched on. In use, Bilibili’s CDN Switcher and Thread Ripper are mutually exclusive.
+
 <p align="center">
-  <img src="./assets/light_mode.png" width="48%" alt="VidBoost main interface in light mode" />
+  <img src="./assets/light_mode_en.png" width="48%" alt="Full popup in light mode with General, YouTube, and Bilibili expanded" />
   &nbsp;
-  <img src="./assets/dark_mode.png" width="48%" alt="VidBoost main interface in dark mode" />
+  <img src="./assets/dark_mode_en.png" width="48%" alt="Full popup in dark mode with General, YouTube, and Bilibili expanded" />
 </p>
 
 ## Feature Overview
@@ -63,11 +69,18 @@ Works on most HTML5 video sites, not just YouTube or Bilibili. The core idea is 
 - `Left / Right` rewinds and fast-forwards
 - Custom speed step, maximum speed, and seek interval
 
+If a player resets your speed, choose Safe, Balanced (default), or Strong under “Hold playback speed.” You can also disable the Z/X/C shortcuts separately.
+
 I mainly use it for YouTube, Bilibili, and online courses, and it also works on many common HTML5 video sites.
 
 Compatibility optimization:
 
 - Douyin high-speed guard. On Douyin, playback speeds above `3x` are often reset by page logic. VidBoost tries to keep the current speed after you switch to a high speed.
+
+**On the main branch after v1.9.7**
+
+- Xiaohongshu videos support speeds up to 16×, with the current speed reflected in the native menu.
+- Enable “Play / pause with Space” in h5player settings to toggle the current video and briefly show its playback status in the upper-left corner. This shortcut is off by default.
 
 <p align="center">
   <img src="./assets/h5_setting.png" width="56%" alt="h5player settings screenshot" />
@@ -172,6 +185,8 @@ Currently supported:
 - Combines multiple outline / shadow / embossed effects
 - Imports custom subtitle fonts
 - Keeps subtitle timing as synchronized as possible at high playback speeds
+- Open the VidBoost button in the player to search for a language, switch tracks, or turn captions on. VidBoost remembers your language and reuses recently loaded tracks.
+- English auto-captions are grouped into phrases using pauses and punctuation. If captions fail to load, an on-screen message explains why.
 - Translate-plugin compatibility: for non-Chinese subtitles, yields to an external translator — Read Frog first (its subtitle translation is turned on automatically), then Cometix Translate (it must already have YouTube subtitle translation enabled; VidBoost falls back to its own rendering if Cometix does not take over), otherwise Immersive Translate
 
 <p align="center">
@@ -291,16 +306,32 @@ Currently supported:
 Both options live inside the "Bilibili Thread Ripper" entry; click the chevron to expand the settings. They are mutually exclusive with the CDN switcher above — enabling either side turns the other off automatically.
 
 <details>
-  <summary>Show the full Bilibili settings panel screenshot</summary>
+  <summary>Show Thread Ripper and No P2P settings</summary>
   <p align="center">
-    <img src="./assets/bilibili_cdnset.png" width="72%" alt="Bilibili full settings screenshot" />
+    <img src="./assets/bilibili_cdnset.png" width="72%" alt="Region preference and No P2P toggle in Bilibili Thread Ripper" />
   </p>
 </details>
+
+#### 5. Preferred Quality by Uploader
+
+Set a preferred quality for selected uploaders and a default for other videos. For example, you can prefer 1080P60 and block 1080P+ to skip the high-bitrate tier when the player falls back.
+
+<p align="center">
+  <img src="./assets/bilibili_quality.png" width="56%" alt="Preferred, default, and blocked quality tiers" />
+</p>
+
+#### 6. Progress in Fullscreen
+
+Enable the bottom progress bar to follow playback after Bilibili hides its fullscreen controls. Set the thickness from 1 to 20 pixels. The bar stays hidden in webpage fullscreen, on live streams, and when Bilibili already shows a persistent bar.
+
+<p align="center">
+  <img src="./assets/bilibili_bottom_progress.png" width="56%" alt="Bilibili fullscreen bar thickness preview" />
+</p>
 
 ## Supported Scenarios
 
 - General HTML5 video sites, including YouTube, Bilibili, online course platforms, and most standard `<video>` player sites
-- Site-specific features: YouTube, Bilibili, Douyin
+- Site-specific features: YouTube, Bilibili, Douyin, and Xiaohongshu (on the main branch after v1.9.7)
 - Additional partial fullscreen adaptations: iQIYI, Youku, Tencent Video, and more
 
 Main permissions and purposes:

@@ -1,6 +1,10 @@
 # VidBoost
 
 <p align="center">
+  <img src="./assets/vidboost-logo.webp" width="112" alt="VidBoost" />
+</p>
+
+<p align="center">
   <strong>简体中文</strong> | <a href="./README.en.md">English</a>
 </p>
 
@@ -29,8 +33,6 @@
 </p>
 
 
-把我认为一些很实用的功能，从各个脚本或插件整合到这一个插件里面
-
 ## 安装
 
 
@@ -44,10 +46,12 @@
 
 ## 插件预览
 
+为展示各项功能，预览图中所有开关均已点亮。实际使用时，B 站「CDN 切换」与「线程撕裂者」只能二选一。
+
 <p align="center">
-  <img src="./assets/light_mode.png" width="48%" alt="VidBoost 主界面（浅色）" />
+  <img src="./assets/light_mode.png" width="48%" alt="浅色主界面全览，通用、YouTube 和 Bilibili 功能分组全部展开" />
   &nbsp;
-  <img src="./assets/dark_mode.png" width="48%" alt="VidBoost 主界面（深色）" />
+  <img src="./assets/dark_mode.png" width="48%" alt="深色主界面全览，通用、YouTube 和 Bilibili 功能分组全部展开" />
 </p>
 
 
@@ -67,11 +71,18 @@
 - `← / →` 快退、快进
 - 支持自定义调速步长、最大倍速、快进快退秒数
 
+遇到会重置倍速的网站，可以在「稳住倍速」里选择安全、均衡（默认）或强力模式。Z/X/C 倍速键也可以单独关闭。
+
 我自己主要拿它看 YouTube、B 站和网课，也在不少常见 HTML5 站点上用。
 
 兼容优化：
 
 - 抖音高倍速守护。超过 `3x` 的倍速在抖音经常会被页面逻辑重置，VidBoost 会在你调到高倍速后尽量守住当前速度。
+
+**v1.9.7 之后的主分支更新**
+
+- 小红书视频支持最高 16× 倍速，原生倍速菜单会同步显示当前速度。
+- 在 h5player 设置里启用「空格键直接播放 / 暂停」后，单按空格即可控制当前视频，左上角短暂显示播放状态。此项默认关闭。
 
 <p align="center">
   <img src="./assets/h5_setting.png" width="56%" alt="h5player 设置截图" />
@@ -180,6 +191,8 @@ YouTube 原生的 `0-9` 数字键会跳进度，正好和上面的快捷倍速�
 - 组合多种描边 / 投影 / 浮雕效果
 - 导入自定义字幕字体
 - 在高倍速场景下尽量保持字幕时间同步
+- 在播放器的 VidBoost 字幕按钮中搜索并切换语言，也可以直接开启字幕。扩展会记住上次选的语言，切回近期看过的语言时可复用缓存。
+- 英文自动字幕会按停顿和标点合并为短句。字幕加载失败时，左上角会提示具体原因。
 - 插件翻译兼容：非中文字幕时让位外部翻译插件——优先 Read Frog（自动开启其字幕翻译），其次 Cometix Translate（需已开启其 YouTube 字幕翻译，未接管则回退自渲染），否则交给沉浸式翻译
 
 <p align="center">
@@ -308,16 +321,32 @@ B 站经常把视频分片调度到 PCDN / 边缘节点，高峰期容易卡在�
 
 
 <details>
-  <summary>展开查看完整的 B 站设置面板截图</summary>
+  <summary>展开查看线程撕裂者与屏蔽 P2P 设置</summary>
   <p align="center">
-    <img src="./assets/bilibili_cdnset.png" width="72%" alt="Bilibili 设置长截图" />
+    <img src="./assets/bilibili_cdnset.png" width="72%" alt="B 站线程撕裂者的加速地区与屏蔽 P2P 开关" />
   </p>
 </details>
+
+#### 5. 按 UP 主指定画质
+
+可以给常看的 UP 主设定目标画质，其他视频使用默认画质。比如想优先看 1080P60，又想跳过 1080P 高码率，就把 1080P+ 加进屏蔽列表。
+
+<p align="center">
+  <img src="./assets/bilibili_quality.png" width="56%" alt="目标画质、默认画质与屏蔽档位" />
+</p>
+
+#### 6. 真全屏底部进度条
+
+开启后，在 B 站全屏看视频时，即使控制条已隐藏，也能从底部细线看到播放进度。粗细可调（1–20 像素）。网页全屏、直播或已显示 B 站常驻进度条时不会叠加。
+
+<p align="center">
+  <img src="./assets/bilibili_bottom_progress.png" width="56%" alt="全屏进度条的粗细预览" />
+</p>
 
 ## 支持场景
 
 - 通用 HTML5 视频网站，包括 YouTube、Bilibili、各类网课平台，以及大多数标准 `<video>` 播放器站点
-- 站点专项功能：YouTube、Bilibili、抖音
+- 站点专项功能：YouTube、Bilibili、抖音，以及小红书（v1.9.7 之后的主分支）
 - 额外做过部分全屏适配：爱奇艺、优酷、腾讯视频等
 
 当前主要权限和用途：
