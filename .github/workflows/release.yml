@@ -18,6 +18,8 @@ jobs:
   release:
     runs-on: ubuntu-latest
     outputs:
+      firefox_xpi_sha256: ${{ steps.firefox_digest.outputs.xpi }}
+      firefox_source_sha256: ${{ steps.firefox_digest.outputs.source }}
       chrome_sha256: ${{ steps.chrome_digest.outputs.sha256 }}
     steps:
       - name: Checkout
@@ -67,6 +69,17 @@ jobs:
         run: |
           digest=$(sha256sum "releases/chrome/vidboost-chrome-${VERSION}.zip")
           echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Record Firefox package checksums
+        id: firefox_digest
+        env:
+          VERSION: ${{ steps.release_tag.outputs.version }}
+        run: |
+          base="releases/firefox/vidboost-firefox-${VERSION}"
+          xpi=$(sha256sum "${base}-unsigned.xpi")
+          source=$(sha256sum "${base}-source.zip")
+          echo "xpi=${xpi%% *}" >> "$GITHUB_OUTPUT"
+          echo "source=${source%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Generate release notes
         run: |
@@ -163,3 +176,49 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           node scripts/publish-edge-store.mjs "$version" "$RUNNER_TEMP/vidboost-chrome-${version}.zip"
+
+  firefox_add_ons:
+    name: Submit to Firefox Add-ons
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    concurrency:
+      group: vidboost-firefox-add-ons
+      cancel-in-progress: false
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Install Mozilla web-ext
+        run: npm install --prefix "$RUNNER_TEMP/amo-cli" --ignore-scripts --no-audit --no-fund web-ext@10.9.0
+
+      - name: Verify Firefox release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          XPI_SHA256: ${{ needs.release.outputs.firefox_xpi_sha256 }}
+          SOURCE_SHA256: ${{ needs.release.outputs.firefox_source_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          version="${GITHUB_REF_NAME#v}"
+          xpi="vidboost-firefox-${version}-unsigned.xpi"
+          source="vidboost-firefox-${version}-source.zip"
+          gh release download "$GITHUB_REF_NAME" --pattern "$xpi" --pattern "$source"
+          printf '%s  %s\n' "$XPI_SHA256" "$xpi" "$SOURCE_SHA256" "$source" | sha256sum --check --strict
+          unzip -q "$xpi" -d amo-extension
+          jq -e --arg version "$version" '.version == $version and .browser_specific_settings.gecko.id == "vidboost@tunecc.dev"' amo-extension/manifest.json
+          unzip -tq "$source"
+
+      - name: Submit listed version with source for review
+        env:
+          WEB_EXT_API_KEY: ${{ vars.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          cd "$RUNNER_TEMP"
+          : "${WEB_EXT_API_KEY:?Missing AMO_JWT_ISSUER}" "${WEB_EXT_API_SECRET:?Missing AMO_JWT_SECRET}"
+          ./amo-cli/node_modules/.bin/web-ext sign --channel=listed --source-dir amo-extension \
+            --upload-source-code "vidboost-firefox-${GITHUB_REF_NAME#v}-source.zip" --approval-timeout=0

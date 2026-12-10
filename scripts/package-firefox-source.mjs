@@ -58,6 +58,7 @@ async function main() {
         .sort();
 
     const sourceEntries = [
+        'popup.html',
         'src',
         'public',
         'scripts',
