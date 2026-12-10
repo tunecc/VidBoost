@@ -115,7 +115,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download and verify the release ZIP
+      - &download_release_zip
+        name: Download and verify the release ZIP
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_SHA256: ${{ needs.release.outputs.chrome_sha256 }}
@@ -135,3 +136,30 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           node scripts/publish-chrome-store.mjs "$version" "$RUNNER_TEMP/vidboost-chrome-${version}.zip"
+
+  edge_add_ons:
+    name: Submit to Microsoft Edge Add-ons
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: vidboost-edge-add-ons
+      cancel-in-progress: false
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - *download_release_zip
+
+      - name: Upload package and submit for certification
+        env:
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+          EDGE_CLIENT_ID: ${{ vars.EDGE_CLIENT_ID }}
+          EDGE_PRODUCT_ID: ${{ vars.EDGE_PRODUCT_ID }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          node scripts/publish-edge-store.mjs "$version" "$RUNNER_TEMP/vidboost-chrome-${version}.zip"
