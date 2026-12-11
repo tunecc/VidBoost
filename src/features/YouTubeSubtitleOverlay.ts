@@ -47,6 +47,16 @@ import {
     isCometixTranslatePresent,
     resolvePluginTranslateYield
 } from './youtube/subtitleOverlay.shared';
+import {
+    NATIVE_TOGGLE_MEMORY_STORAGE_KEY,
+    buildNativeToggleRestoreKey,
+    isSameNativeToggleMemory,
+    mergeNativeToggleMemory,
+    normalizeNativeToggleChannelKey,
+    normalizeNativeToggleMemory,
+    resolveNativeToggleMemory,
+    type NativeSubtitleToggleMemory
+} from './youtube/nativeToggleMemory';
 import { parseYouTubeSubtitleEvents } from './youtube/subtitle/parsers';
 import { postProcessSubtitles } from './youtube/subtitle/processors/subtitle-style';
 import type { SubtitleFragment } from './youtube/subtitle/utils/types';
@@ -72,11 +82,6 @@ import type {
 type PotToken = {
     pot: string | null;
     potc: string | null;
-};
-
-type NativeSubtitleToggleMemory = {
-    defaultEnabled?: boolean;
-    channels?: Record<string, boolean>;
 };
 
 type DragState = {
@@ -134,8 +139,9 @@ const MAX_HANDLE_WIDTH_PX = 44;
 const MAX_HANDLE_HEIGHT_PX = 24;
 const MAX_HANDLE_FONT_SIZE_PX = 16;
 const HANDLE_RESPONSIVE_GROWTH_DAMPING = 0.3;
-const NATIVE_TOGGLE_MEMORY_KEY = 'yt_subtitle_native_toggle_memory';
-const NATIVE_TOGGLE_MEMORY_SUPPRESS_MS = 600;
+// 手势后等 YouTube 应用状态再读取；轮询重试由 TRACK_POLL_MS 兜底。
+const NATIVE_TOGGLE_GESTURE_READ_DELAY_MS = 150;
+const VIDEO_CHANNEL_KEY_CACHE_MAX_ENTRIES = 32;
 
 const DEVICE_PARAM_KEYS = [
     'cbrand',
@@ -469,7 +475,9 @@ export class YouTubeSubtitleOverlay implements Feature {
     private routeKey = '';
     private lastFallbackNoticeKey = '';
     private lastNativeToggleRestoreKey = '';
-    private nativeToggleMemorySuppressUntil = 0;
+    private nativeToggleGestureSequence = 0;
+    private nativeToggleMemoryWriteQueue: Promise<void> = Promise.resolve();
+    private readonly videoChannelKeys = new Map<string, string | null>();
     private loadFailureVideoId = '';
     private consecutiveLoadFailures = 0;
     private subtitleUnavailableVideoId = '';
@@ -483,6 +491,8 @@ export class YouTubeSubtitleOverlay implements Feature {
     /** 已让位给 Cometix 但未确认接管的 key，不再重试，避免让位/回退循环。 */
     private readonly cometixYieldFailedKeys = new Set<string>();
     private manualNativeToggleOnVideoId = '';
+    /** 本视频内发生过用户手势：恢复不再回写记忆，避免和刚记录的状态互相拉扯。 */
+    private nativeToggleTouchedVideoId = '';
 
     private captionWindowObserver: MutationObserver | null = null;
     private captionWindowObserved: HTMLElement | null = null;
@@ -517,6 +527,7 @@ export class YouTubeSubtitleOverlay implements Feature {
     private readonly importedFontCapabilities = new Map<string, SubtitleFontAssetCapabilities | null>();
 
     private readonly handleNavigationStart = () => {
+        this.nativeToggleGestureSequence += 1;
         this.unbindNativeSubtitleButtonObserver();
         this.abortPendingLoad();
         this.stopRenderer();
@@ -525,6 +536,7 @@ export class YouTubeSubtitleOverlay implements Feature {
         this.activeOption = null;
         this.catalogVideoId = '';
         this.manualNativeToggleOnVideoId = '';
+        this.nativeToggleTouchedVideoId = '';
         // 失败集合随导航失效：离开页面后同一视频同一字幕轨应能重新尝试让位（决策 D8）。
         this.cometixYield.reset();
         this.cometixYieldFailedKeys.clear();
@@ -536,6 +548,30 @@ export class YouTubeSubtitleOverlay implements Feature {
 
     private readonly handleNavigationFinish = () => {
         this.scheduleSync(250);
+    };
+
+    /** 只有真实用户手势才触发记忆写入：C 快捷键。 */
+    private readonly handleNativeSubtitleGestureKeydown = (event: KeyboardEvent) => {
+        if (!event.isTrusted) return;
+        if (event.key.toLowerCase() !== 'c' || event.repeat) return;
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        if (
+            !(event.target instanceof Element)
+            || event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='textbox']")
+        ) {
+            return;
+        }
+        this.captureNativeToggleGesture();
+    };
+
+    /** 真实用户手势：CC 按钮或播放器设置里的字幕轨单选菜单。 */
+    private readonly handleNativeSubtitleGestureClick = (event: MouseEvent) => {
+        if (!event.isTrusted) return;
+        if (!(event.target instanceof Element)) return;
+        if (!event.target.closest('#movie_player .ytp-subtitles-button, #movie_player .ytp-settings-menu [role="menuitemradio"]')) {
+            return;
+        }
+        this.captureNativeToggleGesture();
     };
 
     private readonly handleVideoMutation = () => {
@@ -661,6 +697,8 @@ export class YouTubeSubtitleOverlay implements Feature {
         window.addEventListener('popstate', this.handleNavigationFinish);
         document.addEventListener('yt-navigate-start', this.handleNavigationStart, true);
         document.addEventListener('yt-navigate-finish', this.handleNavigationFinish, true);
+        document.addEventListener('keydown', this.handleNativeSubtitleGestureKeydown, true);
+        document.addEventListener('click', this.handleNativeSubtitleGestureClick, true);
 
         this.routePollTimer = window.setInterval(() => {
             const nextRouteKey = this.getRouteKey();
@@ -700,6 +738,10 @@ export class YouTubeSubtitleOverlay implements Feature {
         window.removeEventListener('popstate', this.handleNavigationFinish);
         document.removeEventListener('yt-navigate-start', this.handleNavigationStart, true);
         document.removeEventListener('yt-navigate-finish', this.handleNavigationFinish, true);
+        document.removeEventListener('keydown', this.handleNativeSubtitleGestureKeydown, true);
+        document.removeEventListener('click', this.handleNativeSubtitleGestureClick, true);
+
+        this.nativeToggleGestureSequence += 1;
 
         this.unbindNativeSubtitleButtonObserver();
         this.unbindCaptionWindowObserver();
@@ -710,6 +752,7 @@ export class YouTubeSubtitleOverlay implements Feature {
         this.lastPlayerData = null;
         this.lastPlayerDataAt = 0;
         this.cacheVideoId = '';
+        this.videoChannelKeys.clear();
         this.abortPendingLoad();
         this.stopRenderer();
         this.rebindVideo(null);
@@ -728,6 +771,8 @@ export class YouTubeSubtitleOverlay implements Feature {
         this.subtitleUnavailableVideoId = '';
         this.catalogVideoId = '';
         this.manualNativeToggleOnVideoId = '';
+        this.nativeToggleTouchedVideoId = '';
+        this.nativeToggleGestureSequence += 1;
         this.routeKey = '';
     }
 
@@ -921,6 +966,7 @@ export class YouTubeSubtitleOverlay implements Feature {
         const normalized = canonicalizeLanguageCode(languageCode);
         if (!normalized) return;
 
+        const expectedVideoId = this.getCurrentUrlVideoId();
         this.config = cloneYTSubtitleConfig({
             ...this.config,
             preferredLanguageCode: normalized
@@ -928,6 +974,7 @@ export class YouTubeSubtitleOverlay implements Feature {
         this.syncSubtitleSelectorView();
         void setSettings({ yt_subtitle: cloneYTSubtitleConfig(this.config) });
         await this.enableNativeToggleIfPaused();
+        await this.recordNativeToggleOnFromPanel(expectedVideoId);
         await this.loadSubtitlesForCurrentPage(undefined, 'user-selection');
     }
 
@@ -941,12 +988,33 @@ export class YouTubeSubtitleOverlay implements Feature {
         const expectedVideoId = this.getCurrentUrlVideoId();
         if (!expectedVideoId) return;
 
-        this.suppressNextNativeToggleMemoryWrite();
         await requestYouTubeSubtitleEnsureEnabled();
         // 只豁免「用户真正打开成功的那个视频」：await 期间可能已导航，且 YouTube 菜单打开时强制开启会失败。
         if (this.getCurrentUrlVideoId() !== expectedVideoId) return;
         if (this.readNativeSubtitleButtonState() !== true) return;
         this.manualNativeToggleOnVideoId = expectedVideoId;
+    }
+
+    /**
+     * 从 VidBoost 面板选择语言等同用户主动开启字幕：按当前范围记录为开启（决策 D3）。
+     * 频道模式需要频道键，缺失时补取一次播放器数据。
+     */
+    private async recordNativeToggleOnFromPanel(expectedVideoId: string) {
+        if (!expectedVideoId || !this.shouldRememberNativeToggle()) return;
+        if (this.getCurrentUrlVideoId() !== expectedVideoId) return;
+        if (this.readNativeSubtitleButtonState() !== true) return;
+
+        let channelKey = this.resolveNativeToggleChannelKeyForVideo(expectedVideoId);
+        if (!channelKey) {
+            const response = await requestYouTubeSubtitlePlayerData(expectedVideoId);
+            if (!response?.success || !response.data || response.data.videoId !== expectedVideoId) return;
+            channelKey = normalizeNativeToggleChannelKey(response.data.channelKey);
+            this.cacheVideoChannelKey(expectedVideoId, channelKey);
+        }
+
+        this.nativeToggleGestureSequence += 1;
+        this.nativeToggleTouchedVideoId = expectedVideoId;
+        await this.queueNativeToggleMemoryWrite(channelKey, true);
     }
 
     private handleSubtitleLoadFailure(
@@ -1312,7 +1380,6 @@ export class YouTubeSubtitleOverlay implements Feature {
     private async ensureSubtitlesEnabled(expectedVideoId: string, signal: AbortSignal) {
         if (signal.aborted) return null;
 
-        this.suppressNextNativeToggleMemoryWrite();
         await requestYouTubeSubtitleEnsureEnabled();
         return await this.requestPlayerDataWithRetries(expectedVideoId, signal);
     }
@@ -1939,11 +2006,6 @@ export class YouTubeSubtitleOverlay implements Feature {
         return this.config.rememberNativeToggle === true;
     }
 
-    private shouldApplyNativeToggleMemory() {
-        if (!this.shouldRememberNativeToggle()) return false;
-        return !this.shouldRenderOverlay() || this.shouldFollowNativeToggle();
-    }
-
     private findNativeSubtitleButton() {
         return document.querySelector<HTMLElement>('.ytp-subtitles-button');
     }
@@ -1954,118 +2016,168 @@ export class YouTubeSubtitleOverlay implements Feature {
         return button.getAttribute('aria-pressed') === 'true';
     }
 
-    private suppressNextNativeToggleMemoryWrite() {
-        this.nativeToggleMemorySuppressUntil = Date.now() + NATIVE_TOGGLE_MEMORY_SUPPRESS_MS;
+    /** 手势发生时锁定视频、频道与切换前状态；延迟到 YouTube 应用状态后再读取真实开关。 */
+    private captureNativeToggleGesture() {
+        if (!this.shouldRememberNativeToggle()) return;
+        if (!this.isSupportedPage()) return;
+
+        const player = this.playerRoot();
+        if (!player || player.classList.contains('ad-showing')) return;
+        const wasEnabled = this.readNativeSubtitleButtonState();
+        if (wasEnabled === null) return;
+
+        const videoId = this.getCurrentUrlVideoId();
+        if (!videoId) return;
+
+        const channelKey = this.resolveNativeToggleChannelKeyForVideo(videoId);
+        this.nativeToggleTouchedVideoId = videoId;
+        const sequence = ++this.nativeToggleGestureSequence;
+        window.setTimeout(() => {
+            void this.recordNativeToggleGesture(videoId, channelKey, wasEnabled, sequence);
+        }, NATIVE_TOGGLE_GESTURE_READ_DELAY_MS);
     }
 
-    private shouldSuppressNativeToggleMemoryWrite() {
-        return Date.now() < this.nativeToggleMemorySuppressUntil;
+    private async recordNativeToggleGesture(
+        videoId: string,
+        lockedChannelKey: string | null,
+        wasEnabled: boolean,
+        sequence: number
+    ) {
+        if (sequence !== this.nativeToggleGestureSequence) return;
+        if (!this.shouldRememberNativeToggle()) return;
+        if (this.getCurrentUrlVideoId() !== videoId) return;
+
+        const response = await requestYouTubeSubtitlePlayerData(videoId);
+        if (sequence !== this.nativeToggleGestureSequence) return;
+        if (!response?.success || !response.data || response.data.videoId !== videoId) return;
+        if (response.data.adShowing) return;
+        if (this.getCurrentUrlVideoId() !== videoId) return;
+
+        const enabled = response.data.subtitlesEnabled;
+        if (typeof enabled !== 'boolean') return;
+        // 手势没有真正改变状态（菜单被忽略、快捷键无效等）时不写记忆。
+        if (enabled === wasEnabled) return;
+
+        const channelKey = normalizeNativeToggleChannelKey(response.data.channelKey) ?? lockedChannelKey;
+        this.cacheVideoChannelKey(videoId, channelKey);
+        await this.queueNativeToggleMemoryWrite(channelKey, enabled);
+    }
+
+    /**
+     * 串行化读改写，避免连续手势与面板选择互相覆盖；
+     * 写入只落当前范围（频道或全局），不改另一侧记录（决策 D2）。
+     */
+    private queueNativeToggleMemoryWrite(channelKey: string | null, enabled: boolean): Promise<void> {
+        const task = this.nativeToggleMemoryWriteQueue.then(async () => {
+            if (!this.shouldRememberNativeToggle()) return;
+
+            const scope = {
+                byChannel: this.config.rememberNativeToggleByChannel === true,
+                channelKey
+            };
+            const current = await this.readNativeToggleMemory();
+            const next = mergeNativeToggleMemory(current, scope, enabled);
+            if (isSameNativeToggleMemory(current, next)) return;
+            await storageLocalSet({ [NATIVE_TOGGLE_MEMORY_STORAGE_KEY]: next });
+        });
+        this.nativeToggleMemoryWriteQueue = task.catch((error) => {
+            // 写入失败不阻塞交互；保留旧记忆，等下次手势再写。
+            console.warn('[VidBoost] Failed to persist YouTube subtitle toggle memory.', error);
+        });
+        return this.nativeToggleMemoryWriteQueue;
     }
 
     private async readNativeToggleMemory(): Promise<NativeSubtitleToggleMemory> {
-        try {
-            const result = await storageLocalGet<Record<string, unknown>>(NATIVE_TOGGLE_MEMORY_KEY);
-            const value = result[NATIVE_TOGGLE_MEMORY_KEY];
-            if (!isRecord(value)) return {};
-
-            const channels = isRecord(value.channels)
-                ? Object.entries(value.channels).reduce<Record<string, boolean>>((acc, [channel, enabled]) => {
-                    if (typeof enabled === 'boolean') {
-                        acc[channel] = enabled;
-                    }
-                    return acc;
-                }, {})
-                : {};
-
-            return {
-                defaultEnabled: typeof value.defaultEnabled === 'boolean'
-                    ? value.defaultEnabled
-                    : undefined,
-                channels
-            };
-        } catch {
-            return {};
-        }
-    }
-
-    private async writeNativeToggleMemory(channelKey: string | null, enabled: boolean) {
-        if (!this.shouldRememberNativeToggle()) return;
-
-        const current = await this.readNativeToggleMemory();
-        const next: NativeSubtitleToggleMemory = {
-            ...current,
-            defaultEnabled: enabled,
-            channels: { ...(current.channels ?? {}) }
-        };
-
-        if (this.config.rememberNativeToggleByChannel === true && channelKey) {
-            next.channels = {
-                ...next.channels,
-                [channelKey]: enabled
-            };
-        }
-
-        await storageLocalSet({ [NATIVE_TOGGLE_MEMORY_KEY]: next });
+        const result = await storageLocalGet<Record<string, unknown>>(NATIVE_TOGGLE_MEMORY_STORAGE_KEY);
+        return normalizeNativeToggleMemory(result[NATIVE_TOGGLE_MEMORY_STORAGE_KEY]);
     }
 
     private async resolveRememberedNativeToggle(channelKey: string | null) {
         if (!this.shouldRememberNativeToggle()) return null;
 
-        const memory = await this.readNativeToggleMemory();
-        if (
-            this.config.rememberNativeToggleByChannel === true
-            && channelKey
-            && typeof memory.channels?.[channelKey] === 'boolean'
-        ) {
-            return memory.channels[channelKey];
+        try {
+            const memory = await this.readNativeToggleMemory();
+            return resolveNativeToggleMemory(memory, {
+                byChannel: this.config.rememberNativeToggleByChannel === true,
+                channelKey
+            });
+        } catch {
+            return null;
         }
+    }
 
-        return typeof memory.defaultEnabled === 'boolean' ? memory.defaultEnabled : null;
+    private cacheVideoChannelKey(videoId: string, channelKey: string | null) {
+        this.videoChannelKeys.set(videoId, channelKey);
+        while (this.videoChannelKeys.size > VIDEO_CHANNEL_KEY_CACHE_MAX_ENTRIES) {
+            const oldest = this.videoChannelKeys.keys().next();
+            if (oldest.done) return;
+            this.videoChannelKeys.delete(oldest.value);
+        }
+    }
+
+    private resolveNativeToggleChannelKeyForVideo(videoId: string): string | null {
+        if (this.lastPlayerData?.videoId === videoId) {
+            return normalizeNativeToggleChannelKey(this.lastPlayerData.channelKey);
+        }
+        return this.videoChannelKeys.get(videoId) ?? null;
     }
 
     private async restoreNativeToggleForCurrentPage() {
-        if (!this.shouldApplyNativeToggleMemory()) return;
+        if (!this.shouldRememberNativeToggle()) return;
+        if (!this.isSupportedPage()) return;
 
         const expectedVideoId = this.getCurrentUrlVideoId();
         if (!expectedVideoId) return;
-        // 用户刚在本视频从 VidBoost 面板显式开启字幕，不要用记忆里的关闭状态盖回去。
+        // 用户刚在本视频操作过字幕开关（面板或原生手势），不要用记忆里的状态盖回去。
         if (this.manualNativeToggleOnVideoId === expectedVideoId) return;
+        if (this.nativeToggleTouchedVideoId === expectedVideoId) return;
 
         const response = await requestYouTubeSubtitlePlayerData(expectedVideoId);
-        if (!response?.success || !response.data) return;
+        if (!response?.success || !response.data || response.data.videoId !== expectedVideoId) return;
 
-        const channelKey = response.data.channelKey;
-        const restoreKey = [
-            response.data.videoId,
-            channelKey ?? '',
-            this.config.rememberNativeToggleByChannel === true ? 'channel' : 'default'
-        ].join('|');
+        // 两次 await 期间可能已 SPA 跳转（导航会清掉本视频豁免），写回前复查地址与豁免。
+        if (this.getCurrentUrlVideoId() !== expectedVideoId) return;
+        if (this.manualNativeToggleOnVideoId === expectedVideoId) return;
+        if (this.nativeToggleTouchedVideoId === expectedVideoId) return;
+        // 广告期间 YouTube 接管 CC 状态：跳过，下轮轮询再试（决策 D4）。
+        if (response.data.adShowing) return;
+
+        const channelKey = normalizeNativeToggleChannelKey(response.data.channelKey);
+        this.cacheVideoChannelKey(expectedVideoId, channelKey);
+
+        const byChannel = this.config.rememberNativeToggleByChannel === true;
+        const restoreKey = buildNativeToggleRestoreKey({
+            videoId: expectedVideoId,
+            byChannel,
+            channelKey
+        });
         if (restoreKey === this.lastNativeToggleRestoreKey) return;
 
         const remembered = await this.resolveRememberedNativeToggle(channelKey);
         if (remembered === null) return;
+        if (this.getCurrentUrlVideoId() !== expectedVideoId) return;
+        if (this.manualNativeToggleOnVideoId === expectedVideoId) return;
+        if (this.nativeToggleTouchedVideoId === expectedVideoId) return;
 
-        const current = this.readNativeSubtitleButtonState();
+        // 优先 isSubtitlesOn（页面脚本已折算），回退 aria-pressed；都不可用时下轮重试。
+        const current = typeof response.data.subtitlesEnabled === 'boolean'
+            ? response.data.subtitlesEnabled
+            : this.readNativeSubtitleButtonState();
         if (current === null) return;
         if (current === remembered) {
             this.lastNativeToggleRestoreKey = restoreKey;
             return;
         }
 
-        // 两次 await 期间可能已 SPA 跳转（导航会把 A 视频的豁免清掉），或用户已从面板开启字幕：写回前复查地址与豁免。
-        if (this.getCurrentUrlVideoId() !== expectedVideoId) return;
-        if (this.manualNativeToggleOnVideoId === expectedVideoId) return;
-
-        this.suppressNextNativeToggleMemoryWrite();
         const setResult = await requestYouTubeSubtitleSetEnabled(remembered);
-        if (setResult?.success) {
-            this.lastNativeToggleRestoreKey = restoreKey;
-            this.lastNativeSubtitleButtonState = setResult.enabled;
-            if (setResult.enabled === false && this.shouldRenderOverlay() && this.shouldFollowNativeToggle()) {
-                this.pauseOverlayForNativeToggleOff();
-            } else if (setResult.enabled === true && this.shouldRenderOverlay()) {
-                this.scheduleSync(0);
-            }
+        if (!setResult?.success) return;
+
+        this.lastNativeToggleRestoreKey = restoreKey;
+        this.lastNativeSubtitleButtonState = setResult.enabled;
+        if (setResult.enabled === false && this.shouldRenderOverlay() && this.shouldFollowNativeToggle()) {
+            this.pauseOverlayForNativeToggleOff();
+        } else if (setResult.enabled === true && this.shouldRenderOverlay()) {
+            this.scheduleSync(0);
         }
     }
 
@@ -2136,17 +2248,8 @@ export class YouTubeSubtitleOverlay implements Feature {
         if (nextState === this.lastNativeSubtitleButtonState) return;
         this.lastNativeSubtitleButtonState = nextState;
 
-        if (
-            nextState !== null
-            && this.shouldApplyNativeToggleMemory()
-            && !this.shouldSuppressNativeToggleMemoryWrite()
-        ) {
-            const expectedVideoId = this.getCurrentUrlVideoId();
-            void requestYouTubeSubtitlePlayerData(expectedVideoId || null).then((response) => {
-                const channelKey = response?.success ? response.data?.channelKey ?? null : null;
-                return this.writeNativeToggleMemory(channelKey, nextState);
-            });
-        }
+        // aria-pressed 的自动变化（广告、切轨、扩展自身操作）不写记忆：
+        // 只记录可信用户手势（见 captureNativeToggleGesture）。
 
         if (!this.shouldRenderOverlay() || !this.shouldFollowNativeToggle()) return;
 
@@ -2256,6 +2359,10 @@ export class YouTubeSubtitleOverlay implements Feature {
     private rememberPlayerData(playerData: YouTubeSubtitlePlayerData) {
         this.lastPlayerData = playerData;
         this.lastPlayerDataAt = Date.now();
+        this.cacheVideoChannelKey(
+            playerData.videoId,
+            normalizeNativeToggleChannelKey(playerData.channelKey)
+        );
     }
 
     /**

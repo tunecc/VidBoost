@@ -46,6 +46,10 @@ export type YouTubeSubtitlePlayerData = {
     playerState: number;
     selectedTrack: YouTubeSubtitleSelectedTrack;
     cachedTimedtextUrl: string | null;
+    /** 原生 CC 当前开关状态；播放器 API 不可用时回退 aria-pressed。 */
+    subtitlesEnabled: boolean | null;
+    /** 广告期间不记录/恢复字幕开关。 */
+    adShowing: boolean;
 };
 
 export type YouTubeTimedTextSeg = {

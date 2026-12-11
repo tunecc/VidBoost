@@ -37,6 +37,7 @@ type YouTubePlayerElement = HTMLElement & {
     getPlayerState?: () => number;
     getWebPlayerContextConfig?: () => any;
     getOption?: (module: string, option: string) => any;
+    isSubtitlesOn?: () => boolean;
     toggleSubtitles?: () => void;
 };
 
@@ -290,6 +291,20 @@ function findYoutubePlayer(): YouTubePlayerElement | null {
     ) as YouTubePlayerElement | null;
 }
 
+function isAdShowing(player: YouTubePlayerElement | null = findYoutubePlayer()) {
+    return player?.classList.contains('ad-showing') === true;
+}
+
+function readSubtitlesEnabledForPlayer(player: YouTubePlayerElement | null): boolean | null {
+    try {
+        const playerState = player?.isSubtitlesOn?.();
+        if (typeof playerState === 'boolean') return playerState;
+    } catch {
+        // 播放器 API 在广告/切轨瞬态可能不可用，回退按钮状态。
+    }
+    return readSubtitlesEnabled();
+}
+
 function getPlayerData(expectedVideoId: string | null): YouTubeSubtitlePlayerData | null {
     const player = findYoutubePlayer();
     if (!player) return null;
@@ -314,7 +329,9 @@ function getPlayerData(expectedVideoId: string | null): YouTubeSubtitlePlayerDat
         cver: player.getWebPlayerContextConfig?.()?.innertubeContextClientVersion ?? null,
         playerState: player.getPlayerState?.() ?? -1,
         selectedTrack: extractSelectedTrack(player.getOption?.('captions', 'track')),
-        cachedTimedtextUrl: timedtextUrlCache.get(videoId) ?? null
+        cachedTimedtextUrl: timedtextUrlCache.get(videoId) ?? null,
+        subtitlesEnabled: readSubtitlesEnabledForPlayer(player),
+        adShowing: isAdShowing(player)
     };
 }
 
@@ -350,20 +367,20 @@ function isYoutubeMenuOpen(): boolean {
 }
 
 function setSubtitlesEnabled(enabled: boolean) {
+    const player = findYoutubePlayer();
     const button = document.querySelector<HTMLElement>('.ytp-subtitles-button');
-    if (!button) return { success: false, enabled: false };
+    if (!player || !button) return { success: false, enabled: false };
 
-    let current = readSubtitlesEnabled();
+    let current = readSubtitlesEnabledForPlayer(player);
     if (current === enabled) {
         return { success: true, enabled: current };
     }
 
-    if (isYoutubeMenuOpen()) {
+    if (isAdShowing(player) || isYoutubeMenuOpen()) {
         return { success: false, enabled: current ?? false };
     }
 
-    const player = findYoutubePlayer();
-    if (typeof player?.toggleSubtitles === 'function') {
+    if (typeof player.toggleSubtitles === 'function') {
         try {
             player.toggleSubtitles();
         } catch {
@@ -373,7 +390,7 @@ function setSubtitlesEnabled(enabled: boolean) {
         button.click();
     }
 
-    current = readSubtitlesEnabled();
+    current = readSubtitlesEnabledForPlayer(player);
     return {
         success: current === enabled,
         enabled: current ?? false

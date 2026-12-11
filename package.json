@@ -26,7 +26,8 @@
         "release:notes": "node scripts/generate-release-notes.mjs",
         "check:yt-member-selectors": "node scripts/member-selector-snapshot.mjs",
         "update:yt-member-selectors": "node scripts/member-selector-snapshot.mjs --update",
-        "test:media-kernel": "tsx --test src/features/media-kernel/__tests__/*.test.ts"
+        "test:media-kernel": "tsx --test src/features/media-kernel/__tests__/*.test.ts",
+        "test:subtitle-memory": "tsx --test src/features/youtube/__tests__/nativeToggleMemory.test.ts"
     },
     "devDependencies": {
         "@sveltejs/vite-plugin-svelte": "^3.0.0",
