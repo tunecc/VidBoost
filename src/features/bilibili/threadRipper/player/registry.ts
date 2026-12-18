@@ -1,4 +1,4 @@
-// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit a31eea9 (src/core/player/registry.ts).
+// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit 6c71909 (src/core/player/registry.ts).
 //
 // Adaptation: `flru` comes from the local `../vendor/lru`, `isObject` from
 // `../interceptor/isObject`, the logger from `../logger`, and `ReadonlyURL` from
@@ -6,8 +6,8 @@
 
 import flru from '../vendor/lru';
 import { logger } from '../logger';
-import { classifyCdnUrl, signatureDeadlineOf, signatureFamilyOf } from './cdnClassify';
-import type { CdnUrlClass, SignatureFamily } from './cdnClassify';
+import { classifyCdnUrl, signatureDeadlineOf } from './cdnClassify';
+import type { CdnUrlClass } from './cdnClassify';
 import { parseByteRangeSpec } from './range';
 import type { ByteRange } from './range';
 import { isObject } from '../interceptor/isObject';
@@ -24,7 +24,6 @@ export interface MediaAddress {
     /** pathname + search: the signed address, whatever the host */
     readonly key: string,
     readonly class: CdnUrlClass,
-    readonly family: SignatureFamily,
     /** Unix seconds, `0` if unknown */
     readonly deadline: number
 }
@@ -39,7 +38,6 @@ export interface MediaFile {
     readonly videoKey: string,
     readonly kind: MediaKind,
     readonly codecs: string,
-    readonly mimeType: string,
     /** Bits per second */
     readonly bandwidth: number,
     readonly segmentBase: { readonly init: ByteRange, readonly index: ByteRange } | null,
@@ -47,7 +45,7 @@ export interface MediaFile {
     readonly addresses: readonly MediaAddress[]
 }
 
-/** Every upgcxcode host (upos mirror, Bilibili PoP, Akamai) seen in any playinfo or request */
+/** Every upgcxcode host (upos mirror, Bilibili PoP, and Akamai, which `candidates.ts` leaves out) seen in any playinfo or request */
 export const upgcxcodeHosts = new Set<string>();
 
 /**
@@ -55,6 +53,10 @@ export const upgcxcodeHosts = new Set<string>();
  * so the old addresses keep working until their deadline, and the new ones are fresher
  */
 const filesByPath = flru<MediaFile>(400);
+/** video key -> its files, as listed by its newest playinfo */
+const filesByVideo = flru<readonly MediaFile[]>(32);
+/** video key -> the playurl API URL that listed its newest playinfo, for refreshing signatures */
+const sourcesByVideo = new Map<string, string>();
 let fileCount = 0;
 let videoCount = 0;
 
@@ -65,12 +67,11 @@ export function noteHost(address: MediaAddress) {
     }
 }
 
-/** @returns `null` if the JSON is not a DASH playinfo */
-export function ingestPlayinfo(json: object, meta: string): MediaFile[] | null {
+export function ingestPlayinfo(json: object, meta: string, sourceUrl?: string) {
     const dash = extractDash(json as Record<string, unknown>);
     if (!dash) {
         logger.warn('Invalid Bilibili Playinfo data', { json });
-        return null;
+        return;
     }
 
     const listed: Array<{ kind: MediaKind, representation: Record<string, unknown>, addresses: MediaAddress[], known: MediaFile | null }> = [];
@@ -91,13 +92,11 @@ export function ingestPlayinfo(json: object, meta: string): MediaFile[] | null {
     const files: MediaFile[] = [];
     for (let i = 0, len = listed.length; i < len; i++) {
         const { kind, representation, addresses, known } = listed[i];
-        const mimeType = representation.mimeType ?? representation.mime_type;
         const file: MediaFile = {
             key: known?.key ?? `file-${++fileCount}`,
             videoKey,
             kind,
             codecs: typeof representation.codecs === 'string' ? representation.codecs : '',
-            mimeType: typeof mimeType === 'string' ? mimeType : '',
             bandwidth: Number(representation.bandwidth) || 0,
             segmentBase: segmentBaseOf(representation),
             addresses
@@ -107,15 +106,24 @@ export function ingestPlayinfo(json: object, meta: string): MediaFile[] | null {
             filesByPath.set(addresses[j].pathname, file);
         }
     }
+    filesByVideo.set(videoKey, files);
+    if (sourceUrl !== undefined && sourceUrl !== '') sourcesByVideo.set(videoKey, sourceUrl);
 
     logger.info('CDN URLs extracted', { meta });
-
-    return files;
 }
 
 /** As listed by the newest playinfo: the freshest signed addresses, whichever one was requested */
 export function findFile(address: MediaAddress): MediaFile | null {
     return filesByPath.get(address.pathname) ?? null;
+}
+
+export function filesOf(videoKey: string): readonly MediaFile[] {
+    return filesByVideo.get(videoKey) ?? [];
+}
+
+/** The playurl API URL that can be replayed to refresh this video's signed addresses */
+export function playinfoSourceOf(videoKey: string): string | null {
+    return sourcesByVideo.get(videoKey) ?? null;
 }
 
 /** Read everything the interceptor needs from a CDN URL, once */
@@ -126,7 +134,6 @@ export function toMediaAddress(url: ReadonlyURL): MediaAddress {
         pathname: url.pathname,
         key: url.pathname + url.search,
         class: classifyCdnUrl(url),
-        family: signatureFamilyOf(url),
         deadline: signatureDeadlineOf(url)
     };
 }

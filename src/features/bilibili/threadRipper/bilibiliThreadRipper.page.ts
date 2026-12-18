@@ -123,9 +123,6 @@ type OnResponseHook = (
             onXhrOpen(cb) {
                 xhrHooks.open.add(cb);
             },
-            onAfterXhrOpen(cb) {
-                xhrHooks.afterOpen.add(cb);
-            },
             onXhrResponse(cb) {
                 xhrHooks.response.add(cb);
             },
@@ -171,7 +168,8 @@ type OnResponseHook = (
         h.player.registerPhase({
             type: 'serve',
             name: 'thread-ripper',
-            serve: (request) => (trEnabled ? inner.serve(request) : null)
+            serve: (request) => (trEnabled ? inner.serve(request) : null),
+            serveFetch: (request) => (trEnabled && typeof inner.serveFetch === 'function' ? inner.serveFetch(request) : null)
         });
     }
 
@@ -189,14 +187,14 @@ type OnResponseHook = (
                 let abortFetch = false;
                 for (const onBeforeFetch of onBeforeFetchHooks) {
                     try {
-                        const result = onBeforeFetch(currentFetchArgs);
+                        const result = await onBeforeFetch(currentFetchArgs);
                         if (result === null) {
                             abortFetch = true;
                             break;
                         }
                         if ('body' in result) {
                             abortFetch = true;
-                            mockResponse = result;
+                            mockResponse = result as Response;
                             break;
                         }
                         currentFetchArgs = result;
@@ -244,6 +242,11 @@ type OnResponseHook = (
             if (noP2pEnabled) ensureNoP2pPhase(hook);
             if (trEnabled) ensureServePhase(hook);
             installTakeover();
+            // Local, pull-only diagnostics hook; no network or UI side effects
+            host.__BB_THREAD_RIPPER_DEBUG__ = {
+                stats: () => player.getStats(),
+                diagnostics: () => player.getDiagnostics()
+            };
             return;
         }
 

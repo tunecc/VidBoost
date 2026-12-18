@@ -1,4 +1,4 @@
-// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit a31eea9 (src/core/player/host-model.ts).
+// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit 6c71909 (src/core/player/host-model.ts).
 //
 // Adaptation: `flru` comes from the local `../vendor/lru` and `p50` from `../vendor/percentile`
 // (an inlined `fast-percentile`).
@@ -8,13 +8,12 @@
  *
  * - Speed: per host and video, its recent first-byte times, transfer rates and chunk gaps. An
  *   edge's speed depends on whether it has the video cached, so the next video starts unmeasured.
- * - Reliability: cooldowns, files a host lacks, signature families it refuses, dead addresses.
+ * - Reliability: cooldowns, files a host lacks, signed addresses it refuses.
  */
 
 import flru from '../vendor/lru';
 import { p50 } from '../vendor/percentile';
-import type { SignatureFamily } from './cdnClassify';
-import type { MediaFile } from './registry';
+import type { MediaAddress, MediaFile } from './registry';
 
 /** How a media request ended, from the point of view of its host, address and file */
 export enum MediaOutcome {
@@ -37,8 +36,6 @@ export enum MediaOutcome {
     NoRange = 'no-range',
     /** Redirected off to a P2P CDN */
     Redirect = 'redirect',
-    /** 401 / 403 with a signature past its deadline */
-    Expired = 'expired',
     /** 401 / 403 */
     Refused = 'refused',
     /** 404 / 410 */
@@ -76,7 +73,9 @@ interface Speed {
     /** Bytes per ms of one request */
     readonly rate: number[],
     /** 90th percentile gap between the chunks of a request, ms */
-    readonly gap: number[]
+    readonly gap: number[],
+    /** Last time this host was probed on a measurable range for this video, `-Infinity` if never */
+    probedAt: number
 }
 
 /** One host's reliability. Times are performance.now() ms */
@@ -86,12 +85,7 @@ interface HostRecord {
     /** No new requests to the host until then */
     cooldownUntil: number,
     /** Consecutive failures: grows the backoff, reset by a success */
-    failureStreak: number,
-    /** Key of the last signed address this host served: tried first on it */
-    provenAddress: string | null,
-    readonly acceptedFamilies: Set<SignatureFamily>,
-    /** Signature families this host refuses (Akamai with upos signatures), until */
-    readonly refusedFamilies: Map<SignatureFamily, number>
+    failureStreak: number
 }
 
 const KiB = 1024;
@@ -101,49 +95,38 @@ const PRIOR_TTFB = 350;
 const SAMPLES = 8;
 /** A connection idle for longer is probably closed: a new one costs about another first byte */
 const WARM_MS = 30 * 1000;
-/** Nothing arrived from any host for this long: failures are the viewer's network, not the hosts */
+/** Nothing arrived from any host for this long while requests ran: failures are the viewer's network, not the hosts */
 const NETWORK_DOWN_MS = 3000;
 /** Failures that the viewer's own network going away produces on every host at once */
 const CONNECTION_FAILURES = new Set<MediaOutcome>([
-    MediaOutcome.ConnectFail,
-    MediaOutcome.Network,
-    MediaOutcome.Stall,
-    MediaOutcome.Truncated,
-    MediaOutcome.Reset
+    MediaOutcome.ConnectFail, MediaOutcome.Network, MediaOutcome.Stall, MediaOutcome.Truncated, MediaOutcome.Reset
 ]);
 
 const hosts = new Map<string, HostRecord>();
 /** video key -> hostname -> speed */
 const speeds = flru<Map<string, Speed>>(32);
-/** file key -> hostname -> excluded until */
+/** file key -> hostname, or the URL of one signed address on it -> excluded until */
 const exclusions = flru<Map<string, number>>(256);
-/** Signed addresses (pathname + search) no host will serve */
-const bannedAddresses = flru<true>(512);
-/** Signed addresses some host has served */
-const acceptedAddresses = flru<true>(1024);
 /** Last time bytes arrived from any host */
 let lastBytesAt = -Infinity;
 
 export function estimate(hostname: string, file: MediaFile, bytes: number): HostEstimate {
-    const own = speedsOf(file).get(hostname);
+    const own = speeds.get(file.videoKey)?.get(hostname);
     const rate = own && robust(own.rate, false);
     const typical = typicalSpeed(file);
-    const cold = performance.now() - get(hostname).lastUsedAt > WARM_MS;
+    const cold = performance.now() - (hosts.get(hostname)?.lastUsedAt ?? -Infinity) > WARM_MS;
     const ttfb = ((own && robust(own.ttfb, true)) ?? typical.ttfb) * (cold ? 2 : 1);
-    return {
-        ttfb,
-        rate: rate ?? typical.rate,
-        eta: ttfb + bytes / (rate ?? typical.rate),
-        measured: rate != null,
-        gap: own ? robust(own.gap, true) : null
-    };
+    const effectiveRate = rate ?? typical.rate;
+    return { ttfb, rate: effectiveRate, eta: ttfb + bytes / effectiveRate, measured: rate != null, gap: own ? robust(own.gap, true) : null };
 }
 
 /** The median over the hosts measured on this video, else what is assumed */
 export function typicalSpeed(file: MediaFile) {
+    const byHost = speeds.get(file.videoKey);
+    if (byHost === undefined) return { ttfb: PRIOR_TTFB, rate: PRIOR_RATE };
     const ttfbs: number[] = [];
     const rates: number[] = [];
-    for (const speed of speedsOf(file).values()) {
+    for (const speed of byHost.values()) {
         const ttfb = robust(speed.ttfb, true);
         const rate = robust(speed.rate, false);
         if (ttfb !== null) ttfbs.push(ttfb);
@@ -152,33 +135,29 @@ export function typicalSpeed(file: MediaFile) {
     return { ttfb: ttfbs.length > 0 ? p50(ttfbs) : PRIOR_TTFB, rate: rates.length > 0 ? p50(rates) : PRIOR_RATE };
 }
 
-/** Bytes arrived from some host: the network works */
+/** Bytes arrived from some host, or work resumed after idle: the network works as of now */
 export function noteBytes(now: number) {
     lastBytesAt = now;
 }
 
 export function isCoolingDown(hostname: string, now: number) {
-    return get(hostname).cooldownUntil > now;
+    return (hosts.get(hostname)?.cooldownUntil ?? 0) > now;
 }
 
-export function isExcluded(hostname: string, file: MediaFile, now: number) {
-    return (exclusions.get(file.key)?.get(hostname) ?? 0) > now;
+/** The host lacks the file, or refuses this signed address of it */
+export function isExcluded({ hostname, href }: Pick<MediaAddress, 'hostname' | 'href'>, file: MediaFile, now: number) {
+    const byHost = exclusions.get(file.key);
+    return byHost !== undefined && ((byHost.get(hostname) ?? 0) > now || (byHost.get(href) ?? 0) > now);
 }
 
-export function isFamilyRefused(hostname: string, family: SignatureFamily, now: number) {
-    return (get(hostname).refusedFamilies.get(family) ?? 0) > now;
+/** Record that a host was probed on a range large enough to measure speed for this video */
+export function noteProbe(hostname: string, file: MediaFile, now: number) {
+    getSpeed(hostname, file).probedAt = now;
 }
 
-export function acceptsFamily(hostname: string, family: SignatureFamily) {
-    return get(hostname).acceptedFamilies.has(family);
-}
-
-export function isAddressBanned(key: string) {
-    return bannedAddresses.has(key);
-}
-
-export function provenAddress(hostname: string) {
-    return get(hostname).provenAddress;
+/** When this host was last probed on a measurable range for this video, `-Infinity` if never */
+export function lastProbedAt(hostname: string, file: MediaFile): number {
+    return speeds.get(file.videoKey)?.get(hostname)?.probedAt ?? -Infinity;
 }
 
 /**
@@ -187,12 +166,7 @@ export function provenAddress(hostname: string) {
  * counted until a full one is known); `gap` in ms
  */
 export function recordSpeed(hostname: string, file: MediaFile, sample: { ttfb: number | null, rate: number | null, partial: boolean, gap: number | null }) {
-    const byHost = speedsOf(file);
-    let speed = byHost.get(hostname);
-    if (speed === undefined) {
-        speed = { ttfb: [], rate: [], gap: [] };
-        byHost.set(hostname, speed);
-    }
+    const speed = getSpeed(hostname, file);
     const { ttfb, rate, gap } = sample;
     push(speed.ttfb, ttfb);
     push(speed.rate, rate !== null && rate > 0 && (!sample.partial || speed.rate.length === 0) ? rate : null);
@@ -200,23 +174,19 @@ export function recordSpeed(hostname: string, file: MediaFile, sample: { ttfb: n
 }
 
 /**
+ * @param address the URL the request went to
  * @param alive another request to the host is delivering right now: a connection-level failure
  * is then one bad connection, and the host stays available for the retry
  */
-export function recordOutcome(hostname: string, file: MediaFile, address: { key: string, family: SignatureFamily }, outcome: MediaOutcome, now: number, alive: boolean) {
-    get(hostname).lastUsedAt = now;
-    if (CONNECTION_FAILURES.has(outcome) && (alive || now - lastBytesAt > NETWORK_DOWN_MS)) {
-        return;
-    }
-    const host = get(hostname);
+export function recordOutcome(address: Pick<MediaAddress, 'hostname' | 'href'>, file: MediaFile, outcome: MediaOutcome, now: number, alive: boolean) {
+    const { hostname } = address;
+    const host = getOrCreate(hosts, hostname, () => ({ lastUsedAt: -Infinity, cooldownUntil: 0, failureStreak: 0 }));
+    host.lastUsedAt = now;
+    if (CONNECTION_FAILURES.has(outcome) && (alive || now - lastBytesAt > NETWORK_DOWN_MS)) return;
     switch (outcome) {
         case MediaOutcome.Ok:
             lastBytesAt = now;
             host.failureStreak = 0;
-            host.acceptedFamilies.add(address.family);
-            host.refusedFamilies.delete(address.family);
-            host.provenAddress = address.key;
-            acceptedAddresses.set(address.key, true);
             break;
         case MediaOutcome.Truncated:
         case MediaOutcome.Reset:
@@ -232,24 +202,10 @@ export function recordOutcome(hostname: string, file: MediaFile, address: { key:
         case MediaOutcome.Integrity:
             exclude(hostname, file, Infinity);
             break;
-        case MediaOutcome.Expired:
-            bannedAddresses.set(address.key, true);
-            break;
         case MediaOutcome.Refused:
-            if (!acceptedAddresses.has(address.key)) {
-                if (host.acceptedFamilies.has(address.family)) {
-                    // The host works and no host has served this address: the address is the problem
-                    bannedAddresses.set(address.key, true);
-                } else {
-                    exclude(hostname, file, now + 60 * 1000);
-                }
-            } else if (host.acceptedFamilies.has(address.family)) {
-                // Both work elsewhere: something between this host and this file, not the address
-                exclude(hostname, file, now + 60 * 1000);
-            } else {
-                // The address works elsewhere: this host refuses the whole signature family (Akamai)
-                host.refusedFamilies.set(address.family, now + 30 * 60 * 1000);
-            }
+            // A host may refuse one signature of a file and take the others (bcache nodes refuse some
+            // storages' `os`): a refusal in time is between this host and this signed address
+            exclude(address.href, file, now + 60 * 1000);
             break;
         case MediaOutcome.Throttled:
             cooldown(host, now, 2000 * (2 ** Math.min(host.failureStreak, 3)));
@@ -266,22 +222,18 @@ export function recordOutcome(hostname: string, file: MediaFile, address: { key:
     }
 }
 
-function get(hostname: string): HostRecord {
-    let host = hosts.get(hostname);
-    if (host === undefined) {
-        host = { lastUsedAt: -Infinity, cooldownUntil: 0, failureStreak: 0, provenAddress: null, acceptedFamilies: new Set(), refusedFamilies: new Map() };
-        hosts.set(hostname, host);
+function getOrCreate<V>(store: { get(k: string): V | undefined, set(k: string, v: V): unknown }, key: string, create: () => V): V {
+    let value = store.get(key);
+    if (value === undefined) {
+        value = create();
+        store.set(key, value);
     }
-    return host;
+    return value;
 }
 
-function speedsOf(file: MediaFile) {
-    let byHost = speeds.get(file.videoKey);
-    if (byHost === undefined) {
-        byHost = new Map();
-        speeds.set(file.videoKey, byHost);
-    }
-    return byHost;
+function getSpeed(hostname: string, file: MediaFile): Speed {
+    const byHost = getOrCreate(speeds, file.videoKey, () => new Map<string, Speed>());
+    return getOrCreate(byHost, hostname, () => ({ ttfb: [], rate: [], gap: [], probedAt: -Infinity }));
 }
 
 function cooldown(host: HostRecord, now: number, ms: number) {
@@ -290,29 +242,19 @@ function cooldown(host: HostRecord, now: number, ms: number) {
 }
 
 function exclude(hostname: string, file: MediaFile, until: number) {
-    let byHost = exclusions.get(file.key);
-    if (byHost === undefined) {
-        byHost = new Map();
-        exclusions.set(file.key, byHost);
-    }
-    byHost.set(hostname, until);
+    getOrCreate(exclusions, file.key, () => new Map<string, number>()).set(hostname, until);
 }
 
 /** The median, but a sudden turn for the worse shows at once: the two latest, both 2x worse than it */
 function robust(samples: readonly number[], higherIsWorse: boolean): number | null {
     const len = samples.length;
-    if (len === 0) {
-        return null;
-    }
+    if (len === 0) return null;
     const median = p50(samples as number[]);
+    if (len < 3) return median;
     const latest = samples[len - 1];
     const previous = samples[len - 2];
-    if (higherIsWorse && len >= 3 && latest > 2 * median && previous > 2 * median) {
-        return Math.min(latest, previous);
-    }
-    if (!higherIsWorse && len >= 3 && latest < median / 2 && previous < median / 2) {
-        return Math.max(latest, previous);
-    }
+    if (higherIsWorse && latest > 2 * median && previous > 2 * median) return Math.min(latest, previous);
+    if (!higherIsWorse && latest < median / 2 && previous < median / 2) return Math.max(latest, previous);
     return median;
 }
 

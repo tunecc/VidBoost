@@ -1,14 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
-    acceptsFamily,
     estimate,
-    isAddressBanned,
     isCoolingDown,
     isExcluded,
-    isFamilyRefused,
+    lastProbedAt,
     MediaOutcome,
     noteBytes,
-    provenAddress,
+    noteProbe,
     recordOutcome,
     recordSpeed,
     typicalSpeed
@@ -24,17 +22,20 @@ function makeFile(): MediaFile {
         key: `host-model-file-${n}`,
         videoKey: `host-model-video-${n}`,
         kind: 'video',
-        codecs: 'avc1.640028',
-        mimeType: 'video/mp4',
+        codecs: 'avc1.640032',
         bandwidth: 2000000,
         segmentBase: null,
         addresses: []
     };
 }
 
+function addressOf(hostname: string, href = `/${hostname}?x=1`) {
+    return { hostname, href: `https://${hostname}${href}` };
+}
+
 /** The host just served something, so it is warm and `estimate` does not apply the cold multiplier */
 function warmUp(host: string, file: MediaFile) {
-    recordOutcome(host, file, { key: `/${host}?warm=1`, family: 'upos' }, MediaOutcome.Ok, performance.now(), false);
+    recordOutcome(addressOf(host, `/${host}?warm=1`), file, MediaOutcome.Ok, performance.now(), false);
 }
 
 describe('threadRipper host model estimates', () => {
@@ -117,23 +118,30 @@ describe('threadRipper host model estimates', () => {
         expect(estimate(host, file, 0).ttfb).toBe(100);
 
         // the host has been idle for 31s: its connection is probably closed
-        recordOutcome(host, file, { key: '/warm?x=1', family: 'upos' }, MediaOutcome.Ok, performance.now() - 31 * 1000, false);
+        recordOutcome(addressOf(host, '/warm?x=1'), file, MediaOutcome.Ok, performance.now() - 31 * 1000, false);
         expect(estimate(host, file, 0).ttfb).toBe(200);
+    });
+
+    it('records when a host was last probed on a measurable range', () => {
+        const file = makeFile();
+        const host = 'hm-probe.bilivideo.com';
+        expect(lastProbedAt(host, file)).toBe(-Infinity);
+        noteProbe(host, file, 1234);
+        expect(lastProbedAt(host, file)).toBe(1234);
+        // a later probe replaces the earlier one
+        noteProbe(host, file, 5678);
+        expect(lastProbedAt(host, file)).toBe(5678);
     });
 });
 
 describe('threadRipper recordOutcome transitions', () => {
     const now = performance.now();
 
-    it('records a validated response: proven address and accepted family, no cooldown', () => {
+    it('records a validated response without cooling the host down', () => {
         const file = makeFile();
         const host = 'hm-ok.bilivideo.com';
-        const key = '/ok?x=1';
-        recordOutcome(host, file, { key, family: 'upos' }, MediaOutcome.Ok, now, false);
-        expect(provenAddress(host)).toBe(key);
-        expect(acceptsFamily(host, 'upos')).toBe(true);
+        recordOutcome(addressOf(host, '/ok?x=1'), file, MediaOutcome.Ok, now, false);
         expect(isCoolingDown(host, now)).toBe(false);
-        expect(isAddressBanned(key)).toBe(false);
     });
 
     it('cools a host down by 500ms for Truncated, Reset and Stall', () => {
@@ -142,7 +150,7 @@ describe('threadRipper recordOutcome transitions', () => {
             const host = `hm-short-cool-${i}.bilivideo.com`;
             // these are connection failures: the network must look up for the outcome to count
             noteBytes(now - 100);
-            recordOutcome(host, file, { key: `/short-${i}?x=1`, family: 'upos' }, outcome, now, false);
+            recordOutcome(addressOf(host, `/short-${i}?x=1`), file, outcome, now, false);
             expect(isCoolingDown(host, now + 499), MediaOutcome[outcome]).toBe(true);
             expect(isCoolingDown(host, now + 500), MediaOutcome[outcome]).toBe(false);
         }
@@ -152,30 +160,35 @@ describe('threadRipper recordOutcome transitions', () => {
         const file = makeFile();
         for (const [i, outcome] of [MediaOutcome.BadRange, MediaOutcome.StaleObject, MediaOutcome.NoRange, MediaOutcome.Unverifiable, MediaOutcome.Redirect, MediaOutcome.Missing, MediaOutcome.Integrity].entries()) {
             const host = `hm-exclude-${i}.bilivideo.com`;
-            recordOutcome(host, file, { key: `/exclude-${i}?x=1`, family: 'upos' }, outcome, now, false);
+            const address = addressOf(host, `/exclude-${i}?x=1`);
+            recordOutcome(address, file, outcome, now, false);
             // even an hour later the host has not got this file
-            expect(isExcluded(host, file, now + 60 * 60 * 1000), MediaOutcome[outcome]).toBe(true);
+            expect(isExcluded(address, file, now + 60 * 60 * 1000), MediaOutcome[outcome]).toBe(true);
         }
     });
 
-    it('bans the signed address itself when it has expired', () => {
+    it('excludes a refused signed address for 60s while the host stays usable', () => {
         const file = makeFile();
-        const key = '/expired?x=1';
-        recordOutcome('hm-expired.bilivideo.com', file, { key, family: 'upos' }, MediaOutcome.Expired, now, false);
-        expect(isAddressBanned(key)).toBe(true);
-        // the host itself is not punished for it
-        expect(isCoolingDown('hm-expired.bilivideo.com', now)).toBe(false);
-        expect(isExcluded('hm-expired.bilivideo.com', file, now)).toBe(false);
+        const host = 'hm-refused.bilivideo.com';
+        const refused = addressOf(host, '/refused?x=1');
+        const other = addressOf(host, '/other?x=1');
+        recordOutcome(refused, file, MediaOutcome.Refused, now, false);
+        expect(isExcluded(refused, file, now + 60 * 1000 - 1)).toBe(true);
+        expect(isExcluded(other, file, now + 1000)).toBe(false);
+        expect(isExcluded(refused, file, now + 60 * 1000)).toBe(false);
+        expect(isCoolingDown(host, now + 1000)).toBe(false);
+        // no longer in the enum
+        expect(Object.values(MediaOutcome)).not.toContain('expired');
     });
 
     it('cools a host down by 2000ms scaled by 2^streak for Throttled', () => {
         const file = makeFile();
         const host = 'hm-throttled.bilivideo.com';
-        recordOutcome(host, file, { key: '/t?x=1', family: 'upos' }, MediaOutcome.Throttled, now, false);
+        recordOutcome(addressOf(host, '/t?x=1'), file, MediaOutcome.Throttled, now, false);
         expect(isCoolingDown(host, now + 1999)).toBe(true);
         expect(isCoolingDown(host, now + 2000)).toBe(false);
         // streak 1: 2000 * 2
-        recordOutcome(host, file, { key: '/t?x=1', family: 'upos' }, MediaOutcome.Throttled, now + 2000, false);
+        recordOutcome(addressOf(host, '/t?x=1'), file, MediaOutcome.Throttled, now + 2000, false);
         expect(isCoolingDown(host, now + 2000 + 3999)).toBe(true);
         expect(isCoolingDown(host, now + 2000 + 4000)).toBe(false);
     });
@@ -183,14 +196,14 @@ describe('threadRipper recordOutcome transitions', () => {
     it('cools a host down by 1000ms scaled by 2^streak for ServerError and Network', () => {
         const file = makeFile();
         const serverHost = 'hm-server-error.bilivideo.com';
-        recordOutcome(serverHost, file, { key: '/se?x=1', family: 'upos' }, MediaOutcome.ServerError, now, false);
+        recordOutcome(addressOf(serverHost, '/se?x=1'), file, MediaOutcome.ServerError, now, false);
         expect(isCoolingDown(serverHost, now + 999)).toBe(true);
         expect(isCoolingDown(serverHost, now + 1000)).toBe(false);
 
         // Network is a connection failure: it only counts while the network is otherwise up
         const networkHost = 'hm-network.bilivideo.com';
         noteBytes(now - 100);
-        recordOutcome(networkHost, file, { key: '/nw?x=1', family: 'upos' }, MediaOutcome.Network, now, false);
+        recordOutcome(addressOf(networkHost, '/nw?x=1'), file, MediaOutcome.Network, now, false);
         expect(isCoolingDown(networkHost, now + 999)).toBe(true);
         expect(isCoolingDown(networkHost, now + 1000)).toBe(false);
     });
@@ -199,7 +212,7 @@ describe('threadRipper recordOutcome transitions', () => {
         const file = makeFile();
         const host = 'hm-connect-fail.bilivideo.com';
         noteBytes(now - 100);
-        recordOutcome(host, file, { key: '/cf?x=1', family: 'upos' }, MediaOutcome.ConnectFail, now, false);
+        recordOutcome(addressOf(host, '/cf?x=1'), file, MediaOutcome.ConnectFail, now, false);
         expect(isCoolingDown(host, now + 60 * 1000 - 1)).toBe(true);
         expect(isCoolingDown(host, now + 60 * 1000)).toBe(false);
         // streak 2 caps the multiplier: 60s * 4. Every later call is 60s later, so the network
@@ -207,7 +220,7 @@ describe('threadRipper recordOutcome transitions', () => {
         let t = now + 60 * 1000;
         for (let i = 0; i < 3; i++) {
             noteBytes(t - 100);
-            recordOutcome(host, file, { key: '/cf?x=1', family: 'upos' }, MediaOutcome.ConnectFail, t, false);
+            recordOutcome(addressOf(host, '/cf?x=1'), file, MediaOutcome.ConnectFail, t, false);
             t += 60 * 1000;
         }
         // the later failures are capped at 60s * 4: cooldownUntil is the last call plus 4*60s
@@ -218,9 +231,9 @@ describe('threadRipper recordOutcome transitions', () => {
     it('exempts connection failures while another request to the host is alive', () => {
         const file = makeFile();
         const host = 'hm-alive.bilivideo.com';
-        recordOutcome(host, file, { key: '/alive?x=1', family: 'upos' }, MediaOutcome.ConnectFail, now, true);
+        recordOutcome(addressOf(host, '/alive?x=1'), file, MediaOutcome.ConnectFail, now, true);
         expect(isCoolingDown(host, now + 60 * 1000)).toBe(false);
-        recordOutcome(host, file, { key: '/alive?x=1', family: 'upos' }, MediaOutcome.Stall, now, true);
+        recordOutcome(addressOf(host, '/alive?x=1'), file, MediaOutcome.Stall, now, true);
         expect(isCoolingDown(host, now + 1000)).toBe(false);
     });
 
@@ -229,62 +242,12 @@ describe('threadRipper recordOutcome transitions', () => {
         const host = 'hm-network-down.bilivideo.com';
         // the viewer's network went away: bytes last arrived 4s ago
         noteBytes(now - 4000);
-        recordOutcome(host, file, { key: '/down?x=1', family: 'upos' }, MediaOutcome.Network, now, false);
+        recordOutcome(addressOf(host, '/down?x=1'), file, MediaOutcome.Network, now, false);
         expect(isCoolingDown(host, now + 5000)).toBe(false);
         // and once the network works again, the same outcome counts
         noteBytes(now - 100);
-        recordOutcome(host, file, { key: '/down2?x=1', family: 'upos' }, MediaOutcome.Network, now, false);
+        recordOutcome(addressOf(host, '/down2?x=1'), file, MediaOutcome.Network, now, false);
         expect(isCoolingDown(host, now + 999)).toBe(true);
-    });
-});
-
-describe('threadRipper Refused disambiguation', () => {
-    const now = performance.now();
-
-    it('bans an address no host ever served when the host otherwise works', () => {
-        const file = makeFile();
-        const host = 'hm-refused-a.bilivideo.com';
-        recordOutcome(host, file, { key: '/a-known?x=1', family: 'upos' }, MediaOutcome.Ok, now, false);
-        recordOutcome(host, file, { key: '/a-unknown?x=1', family: 'upos' }, MediaOutcome.Refused, now + 10, false);
-        expect(isAddressBanned('/a-unknown?x=1')).toBe(true);
-        expect(isExcluded(host, file, now + 20)).toBe(false);
-        expect(isFamilyRefused(host, 'upos', now + 20)).toBe(false);
-    });
-
-    it('excludes the host from the file for 60s when neither the host nor the address is known', () => {
-        const file = makeFile();
-        const host = 'hm-refused-b.bilivideo.com';
-        recordOutcome(host, file, { key: '/b?x=1', family: 'upos' }, MediaOutcome.Refused, now, false);
-        expect(isAddressBanned('/b?x=1')).toBe(false);
-        expect(isExcluded(host, file, now + 60 * 1000 - 1)).toBe(true);
-        expect(isExcluded(host, file, now + 60 * 1000)).toBe(false);
-        expect(isFamilyRefused(host, 'upos', now + 1000)).toBe(false);
-    });
-
-    it('excludes the host from the file for 60s when both the host and the address work elsewhere', () => {
-        const file = makeFile();
-        const host = 'hm-refused-c.bilivideo.com';
-        // the address is served fine by another host
-        recordOutcome('hm-refused-c-other.bilivideo.com', file, { key: '/c?x=1', family: 'upos' }, MediaOutcome.Ok, now, false);
-        // this host knows the signature family, so it is not refusing the family
-        recordOutcome(host, file, { key: '/c-other?x=1', family: 'upos' }, MediaOutcome.Ok, now, false);
-        recordOutcome(host, file, { key: '/c?x=1', family: 'upos' }, MediaOutcome.Refused, now + 10, false);
-        expect(isAddressBanned('/c?x=1')).toBe(false);
-        expect(isExcluded(host, file, now + 30 * 1000)).toBe(true);
-        expect(isFamilyRefused(host, 'upos', now + 30 * 1000)).toBe(false);
-    });
-
-    it('marks the whole signature family refused for 30 minutes when only the address works elsewhere', () => {
-        const file = makeFile();
-        const host = 'hm-refused-d.bilivideo.com';
-        // the address itself is served fine elsewhere
-        recordOutcome('hm-refused-d-other.bilivideo.com', file, { key: '/d?x=1', family: 'upos' }, MediaOutcome.Ok, now, false);
-        // this host has never accepted the family
-        recordOutcome(host, file, { key: '/d?x=1', family: 'upos' }, MediaOutcome.Refused, now + 10, false);
-        expect(isFamilyRefused(host, 'upos', now + 10 + 29 * 60 * 1000)).toBe(true);
-        expect(isFamilyRefused(host, 'upos', now + 10 + 30 * 60 * 1000)).toBe(false);
-        expect(isAddressBanned('/d?x=1')).toBe(false);
-        expect(isExcluded(host, file, now + 20)).toBe(false);
     });
 });
 

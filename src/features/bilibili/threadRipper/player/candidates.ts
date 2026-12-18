@@ -1,27 +1,29 @@
-// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit a31eea9 (src/core/player/candidates.ts).
+// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit 6c71909 (src/core/player/candidates.ts).
 //
 // Adaptation: `foxts/add-array-elements-to-set` and `foxts/pick-random` come from the local
-// `../vendor/foxts`.
+// `../vendor/foxts`; VidBoost's delivery-region preference (`setRegionPreference`, `RegionFallback`)
+// is kept on top of the upstream candidate construction.
 
 /**
  * Every URL a media request could be fetched from, and which one the browser should fetch.
  *
- * A signed upgcxcode address is valid on any upgcxcode host (a Bilibili CDN host serving
- * `/upgcxcode/` paths, P2P / PCDN ones aside): the host is not part of the signature. So the
+ * A signed upgcxcode address (a path starting with `/upgcxcode/`) is valid on any upgcxcode host (a
+ * Bilibili CDN host serving `/upgcxcode/` paths; P2P / PCDN ones aside, and Akamai aside, which
+ * only takes its own signed addresses): the host is not part of the signature. An MCDN address
+ * wrapping one (`/v1/resource/upgcxcode/...`) is not: it is signed for its own host. So the
  * candidates of a request are the URL it asked for and every address the playinfo lists for its
- * file, as they are, plus each of those signatures on every upgcxcode host (the file's own, every
- * host seen in any playinfo, the seeds).
+ * file, as they are, plus each of those upgcxcode signatures on every upgcxcode host (the file's
+ * own, every host seen in any playinfo, the seeds).
  *
  * Policy phases (no-p2p) then decide which candidates are acceptable, dropping and converting
  * some. The browser fetches one of what is left natively, and a serve phase (thread-ripper) races
  * them all.
  */
 
-import { addArrayElementsToSet } from '../vendor/foxts';
-import { pickOne } from '../vendor/foxts';
+import { addArrayElementsToSet, pickOne } from '../vendor/foxts';
 import { hostRegion, isAkamaiHost, isMirrorHost, isP2PCDNDomain } from './cdnClassify';
-import type { HostRegion, SignatureFamily } from './cdnClassify';
-import { isAddressBanned, isCoolingDown, isExcluded, isFamilyRefused } from './hostModel';
+import type { HostRegion } from './cdnClassify';
+import { isCoolingDown, isExcluded } from './hostModel';
 import { upgcxcodeHosts } from './registry';
 import type { MediaAddress, MediaFile } from './registry';
 
@@ -44,25 +46,12 @@ export enum CandidateTier {
     Proxy = 5,
     /** A P2P / PCDN host */
     P2P = 6,
-    /**
-     * A signature on a host not known to accept it: upos ones on Akamai refuse with 403 (verified),
-     * Akamai ones elsewhere are unverified. Kept, tried last, and the refusal is learned
-     */
-    Foreign = 7,
     /** A valid host outside the user's preferred delivery region: last resort only */
-    RegionFallback = 8
+    RegionFallback = 7
 }
 
-/** One URL a media request could go to */
-export interface MediaCandidate {
-    readonly href: string,
-    readonly hostname: string,
-    /** pathname + search: the signed address, whatever the host */
-    readonly key: string,
-    /** Which hosts can verify the signature */
-    readonly family: SignatureFamily,
-    /** When the signature expires, unix seconds, `0` if unknown */
-    readonly deadline: number,
+/** One URL a media request could go to: an address, and how it ranks before anything is measured */
+export interface MediaCandidate extends MediaAddress {
     readonly tier: CandidateTier,
     /** Served by a P2P / PCDN host */
     readonly p2p: boolean
@@ -75,24 +64,25 @@ const DEADLINE_MARGIN_MS = 60 * 1000;
 
 /**
  * upgcxcode hosts, tried even before any playinfo lists them. Which ones work, and how fast, is
- * learned: Akamai included, although it is known to refuse upos signatures. Never a P2P / PCDN
- * host (`isP2PCDNDomain`).
+ * learned. Never a P2P / PCDN host (`isP2PCDNDomain`), never Akamai (`isAkamaiHost`).
  */
 const SEED_HOSTS = [
     'upos-sz-mirrorali.bilivideo.com',
-    'upos-sz-mirrorhw.bilivideo.com',
+    // 'upos-sz-mirrorhw.bilivideo.com', -- redirected to P2P CDN
     'upos-sz-mirrorbos.bilivideo.com',
     'upos-sz-mirror08c.bilivideo.com',
     'upos-sz-mirrorbd.bilivideo.com',
     'upos-sz-mirrorcos.bilivideo.com',
     'upos-sz-mirrorcoso1.bilivideo.com',
     'upos-sz-mirrorcosb.bilivideo.com',
+    'upos-sz-staticcos-cmask.bilivideo.com',
     'upos-sz-mirrorcosov.bilivideo.com',
     'upos-sz-mirroraliov.bilivideo.com',
     'upos-sz-estgoss.bilivideo.com',
     'cn-hk-eq-01-01.bilivideo.com',
     'cn-hk-eq-01-03.bilivideo.com',
-    'upos-hz-mirrorakam.akamaized.net'
+    'cn-hk-eq-01-09.bilivideo.com',
+    'cn-hk-eq-01-13.bilivideo.com'
 ];
 
 /**
@@ -121,27 +111,18 @@ export function mediaCandidates(requested: MediaAddress | null, file: MediaFile 
         const source = sources[i];
         add(asListed(source));
 
-        const { key, family, deadline } = source;
-        // PCDN edges wrap the swappable /upgcxcode/ path in a /v1/resource transport prefix.
-        // The signature rides on the query, so the swap key is the bare /upgcxcode/ suffix:
-        // keeping the wrapper makes every official mirror answer 403.
-        const swapKey = key.replace(/^\/v\d\/resource(?=\/upgcxcode\/)/, '');
-        if (source.pathname.includes('/upgcxcode/') && !moved.has(swapKey)) {
-            moved.add(swapKey);
+        const { key } = source;
+        if (source.pathname.startsWith('/upgcxcode/') && !isAkamaiHost(source.hostname) && !moved.has(key)) {
+            moved.add(key);
             for (let j = 0, count = upgcxcodeHosts.length; j < count; j++) {
                 const hostname = upgcxcodeHosts[j];
-                add({
-                    href: `https://${hostname}${swapKey}`,
-                    hostname,
-                    key: swapKey,
-                    family,
-                    deadline,
-                    tier: tierOnHost(hostname, family),
-                    p2p: false
-                });
+                // The path is an upgcxcode one wherever it is moved: only the host tells mirror from PoP
+                const mirror = isMirrorHost(hostname);
+                add({ ...source, href: `https://${hostname}${key}`, hostname, class: mirror ? 'mirror' : 'bcache', tier: mirror ? CandidateTier.Mirror : CandidateTier.Bcache, p2p: false });
             }
         }
     }
+
     // Region preference: demote as-listed candidates from the non-preferred region below every
     // preferred-region candidate (never drop them — they are the whole-pool fallback). Swap
     // candidates are already preferred-region via `upgcxcodeHostsOf`; P2P ones keep their tier.
@@ -160,12 +141,10 @@ export function mediaCandidates(requested: MediaAddress | null, file: MediaFile 
     return candidates;
 }
 
-/** Not banned, not about to expire, and this host neither refuses its signature nor lacks the file */
+/** Not about to expire, and this host neither lacks the file nor refuses this address of it */
 export function isCandidateUsable(candidate: MediaCandidate, file: MediaFile | null, now: number, nowSec: number) {
-    return !isAddressBanned(candidate.key)
-        && (candidate.deadline === 0 || (candidate.deadline - nowSec) * 1000 > DEADLINE_MARGIN_MS)
-        && !isFamilyRefused(candidate.hostname, candidate.family, now)
-        && (file === null || !isExcluded(candidate.hostname, file, now));
+    return (candidate.deadline === 0 || (candidate.deadline - nowSec) * 1000 > DEADLINE_MARGIN_MS)
+        && (file === null || !isExcluded(candidate, file, now));
 }
 
 /** The candidate a request made for this address stands for, `null` if it is not acceptable */
@@ -211,6 +190,7 @@ function upgcxcodeHostsOf(file: MediaFile | null) {
     for (const hostname of upgcxcodeHosts) names.add(hostname);
     addArrayElementsToSet(names, SEED_HOSTS);
     return Array.from(names).filter(hostname => !isP2PCDNDomain(hostname)
+        && !isAkamaiHost(hostname)
         && (regionPreference === 'auto' || hostRegion(hostname) === regionPreference));
 }
 
@@ -224,29 +204,12 @@ export function setRegionPreference(preference: 'auto' | HostRegion): void {
     regionPreference = preference;
 }
 
-/** A signature moved onto an upgcxcode host (never a P2P one) */
-function tierOnHost(hostname: string, family: SignatureFamily) {
-    if ((family === 'akam') !== isAkamaiHost(hostname)) {
-        return CandidateTier.Foreign;
-    }
-    // The path is an upgcxcode one wherever it is moved: only the host tells mirror from PoP
-    return isMirrorHost(hostname) ? CandidateTier.Mirror : CandidateTier.Bcache;
-}
-
 /** An address as it was given: non-P2P ones over HTTPS, P2P ones untouched (their own ports) */
 function asListed(source: MediaAddress): MediaCandidate {
-    const { hostname, key, family, deadline } = source;
-    const p2p = isP2PCDNDomain(hostname) || source.class === 'mcdn-upgcxcode' || source.class === 'mcdn-tf' || source.class === 'szbdyd';
-    if (p2p) {
-        return { href: source.href, hostname, key, family, deadline, tier: CandidateTier.P2P, p2p };
+    const { hostname, class: cls } = source;
+    if (cls === 'mcdn-upgcxcode' || cls === 'mcdn-tf' || cls === 'szbdyd' || isP2PCDNDomain(hostname)) {
+        return { ...source, tier: CandidateTier.P2P, p2p: true };
     }
-    let tier: CandidateTier;
-    if (PROXY_HOST_RE.test(hostname)) {
-        tier = CandidateTier.Proxy;
-    } else if (source.class === 'bcache') {
-        tier = CandidateTier.ListedBcache;
-    } else {
-        tier = CandidateTier.ListedMirror;
-    }
-    return { href: `https://${hostname}${key}`, hostname, key, family, deadline, tier, p2p };
+    const tier = PROXY_HOST_RE.test(hostname) ? CandidateTier.Proxy : (cls === 'bcache' ? CandidateTier.ListedBcache : CandidateTier.ListedMirror);
+    return { ...source, href: `https://${hostname}${source.key}`, tier, p2p: false };
 }

@@ -1,4 +1,4 @@
-// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit a31eea9 (src/utils/xhr-override.ts).
+// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit 6c71909 (src/utils/xhr-override.ts).
 //
 // Adaptation: the userscript's `unsafeWindow` (the page window through the GM sandbox) becomes the
 // MAIN-world `window`; `foxts/noop` and the hook types come from the local `vendor/` and `types.ts`.
@@ -11,7 +11,6 @@ import { disguiseAsNative } from './fakeNativeFunction';
 /** Filled by the bootstrap's `hook.onXhr*` */
 export const xhrHooks = {
     open: new Set<OnXhrOpenHook>(),
-    afterOpen: new Set<(xhr: XMLHttpRequest) => void>(),
     response: new Set<(method: string, url: string | URL, response: unknown, xhr: XMLHttpRequest) => unknown>(),
     send: new Set<OnXhrSendHook>()
 };
@@ -26,16 +25,11 @@ const enum ReadyState {
 
 /* eslint-disable @typescript-eslint/unbound-method -- only called with Reflect.apply */
 const NativeXMLHttpRequest = window.XMLHttpRequest;
-const nativeSend = NativeXMLHttpRequest.prototype.send;
 /**
- * Captured before any page script runs: the page may wrap these later (monitoring SDKs do), and our
- * own events and listeners should neither go through its wrappers nor show up in them
+ * Captured before any page script runs: the page may wrap it later (monitoring SDKs do), and our
+ * own events should not go through its wrappers
  */
-const {
-    dispatchEvent: nativeDispatchEvent,
-    addEventListener: nativeAddEventListener,
-    removeEventListener: nativeRemoveEventListener
-} = window.EventTarget.prototype;
+const { dispatchEvent: nativeDispatchEvent } = window.EventTarget.prototype;
 /* eslint-enable @typescript-eslint/unbound-method */
 
 interface XhrState {
@@ -73,12 +67,11 @@ export class SyntheticXhrSink {
     /** Lower-cased names: each one once, as `Headers` iteration gives them */
     headers = new Map<string, string>();
     body: ArrayBuffer | null = null;
-    /** No more events: finished, failed, aborted, handed back or re-opened */
+    /** No more events: finished, failed, aborted or re-opened */
     ended = false;
-    /** Headers received: from here on the request can no longer fall back to native */
+    /** Headers received */
     private committed = false;
     private lastProgressAt = -Infinity;
-    private readonly sentAt = performance.now();
     private timer: ReturnType<typeof setTimeout> | null = null;
     private readonly controller = new AbortController();
     /** Aborted when the page calls `abort()`, re-opens the XHR, or its `timeout` elapses */
@@ -86,8 +79,7 @@ export class SyntheticXhrSink {
 
     constructor(
         private readonly xhr: XMLHttpRequest,
-        private readonly state: XhrState,
-        private readonly requestBody: XhrSendContext['body']
+        private readonly state: XhrState
     ) {}
 
     /** The spec's send() flag: set while the request is in flight */
@@ -112,7 +104,7 @@ export class SyntheticXhrSink {
                     responder(this);
                 } catch (e) {
                     logger.error('XMLHttpRequest responder failed', e, { url: this.state.url });
-                    if (!this.fallbackToNative()) this.error();
+                    this.error();
                 }
             })
             .finally(noop);
@@ -162,27 +154,6 @@ export class SyntheticXhrSink {
 
     error() {
         if (this.inFlight) this.fail('error', 'XMLHttpRequest failed', 'NetworkError');
-    }
-
-    fallbackToNative() {
-        if (!this.inFlight || this.committed) return false;
-        this.clearTimer();
-        this.ended = true;
-        this.state.fake = null;
-        this.state.nativeSent = true;
-        const { xhr } = this;
-        // Keep the page's timeout budget: native send() restarts the clock
-        if (xhr.timeout > 0) {
-            xhr.timeout = Math.max(1, Math.round(xhr.timeout - (performance.now() - this.sentAt)));
-        }
-        // Native send() fires `loadstart` again, but the page has already seen it
-        Reflect.apply(nativeAddEventListener, xhr, ['loadstart', stopImmediatePropagation, { capture: true, once: true }]);
-        try {
-            Reflect.apply(nativeSend, xhr, [this.requestBody]);
-        } finally {
-            Reflect.apply(nativeRemoveEventListener, xhr, ['loadstart', stopImmediatePropagation, { capture: true }]);
-        }
-        return true;
     }
 
     /** The page aborted it */
@@ -296,14 +267,6 @@ export const PatchedXMLHttpRequest = class extends NativeXMLHttpRequest {
         if (previous && previous.readyState !== ReadyState.OPENED) {
             Reflect.apply(nativeDispatchEvent, this, [new window.Event('readystatechange')]);
         }
-
-        for (const onAfterXhrOpen of xhrHooks.afterOpen) {
-            try {
-                onAfterXhrOpen(this);
-            } catch (e) {
-                logger.error('Failed to call onAfterXhrOpen', e);
-            }
-        }
     }
 
     setRequestHeader(name: string, value: string) {
@@ -329,23 +292,20 @@ export const PatchedXMLHttpRequest = class extends NativeXMLHttpRequest {
         if (state.fake) {
             throw invalidState('Failed to execute \'send\' on \'XMLHttpRequest\': The object\'s state must be OPENED.');
         }
-        if (state.nativeSent || xhrHooks.send.size === 0) {
+        if (state.nativeSent) {
             state.nativeSent = true;
             return super.send(body);
         }
 
         const ctx: XhrSendContext = {
-            xhr: this,
             method: state.method.toUpperCase(),
             url: state.url,
-            originalUrl: state.originalUrl,
             async: state.async,
             hasUrlCredentials: state.hasUrlCredentials,
             headers: state.headers,
             body,
             responseType: this.responseType,
-            withCredentials: this.withCredentials,
-            timeout: this.timeout
+            withCredentials: this.withCredentials
         };
 
         let responder: XhrResponder | null = null;
@@ -371,7 +331,7 @@ export const PatchedXMLHttpRequest = class extends NativeXMLHttpRequest {
             return super.send(body);
         }
 
-        state.fake = new SyntheticXhrSink(this, state, body);
+        state.fake = new SyntheticXhrSink(this, state);
         state.fake.start(responder);
     }
 
@@ -490,10 +450,6 @@ for (let i = 0, len = patchedKeys.length; i < len; i++) {
     }
 }
 disguiseAsNative(PatchedXMLHttpRequest as Function, NativeXMLHttpRequest as unknown as Function);
-
-function stopImmediatePropagation(e: Event) {
-    e.stopImmediatePropagation();
-}
 
 function invalidState(message: string) {
     return new window.DOMException(message, 'InvalidStateError');

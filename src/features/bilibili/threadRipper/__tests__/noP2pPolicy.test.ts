@@ -1,14 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { mediaCandidates } from '../player/candidates';
-import { CandidateTier } from '../player/candidates';
-import { ingestPlayinfo } from '../player/registry';
+import { CandidateTier, mediaCandidates } from '../player/candidates';
+import { findFile, ingestPlayinfo, toMediaAddress } from '../player/registry';
 import type { MediaFile } from '../player/registry';
 import { noP2PPolicy } from '../noP2pPolicy';
 
 const VIDEO_PATHNAME = '/upgcxcode/61/03/368854061/Dd1/Dd1-1-30080.m4s';
 
 function ingestFile(baseUrl: string): MediaFile {
-    const files = ingestPlayinfo({
+    ingestPlayinfo({
         code: 0,
         data: {
             dash: {
@@ -17,14 +16,15 @@ function ingestFile(baseUrl: string): MediaFile {
                     baseUrl,
                     bandwidth: 2000000,
                     mimeType: 'video/mp4',
-                    codecs: 'avc1.640028'
+                    codecs: 'avc1.640032'
                 }],
                 audio: []
             }
         }
     }, 'no-p2p policy test');
-    expect(files).not.toBeNull();
-    return files![0];
+    const file = findFile(toMediaAddress(new URL(baseUrl)));
+    expect(file).not.toBeNull();
+    return file!;
 }
 
 describe('threadRipper no-p2p policy', () => {
@@ -54,8 +54,6 @@ describe('threadRipper no-p2p policy', () => {
         expect(converted.key).toBe(`/v1/resource?deadline=1728000000&upsig=s1&xy_usource=${source}`);
         expect(converted.tier).toBe(CandidateTier.Source);
         expect(converted.p2p).toBe(false);
-        // the signature metadata is carried over
-        expect(converted.family).toBe(candidates[0].family);
         expect(converted.deadline).toBe(candidates[0].deadline);
     });
 
@@ -75,8 +73,27 @@ describe('threadRipper no-p2p policy', () => {
         expect(converted.hostname).toBe('proxy-tf-all-ws.bilivideo.com');
         expect(converted.tier).toBe(CandidateTier.Proxy);
         expect(converted.p2p).toBe(false);
-        expect(converted.family).toBe(candidates[0].family);
         expect(converted.deadline).toBe(candidates[0].deadline);
+    });
+
+    it('fetches a wrapped /v1/resource/upgcxcode URL through the proxy and keeps its deadline', () => {
+        const original = `https://xy220x202x9x135xy.mcdn.bilivideo.cn:8082/v1/resource${VIDEO_PATHNAME}?deadline=1728000000&upsig=w1&os=mcdn`;
+        const file = ingestFile(original);
+        const candidates = mediaCandidates(null, file);
+        expect(candidates.length).toBe(1);
+        expect(candidates[0].class).toBe('mcdn-tf');
+        expect(candidates[0].tier).toBe(CandidateTier.P2P);
+
+        const acceptable = noP2PPolicy(candidates);
+        expect(acceptable.length).toBe(1);
+        const converted = acceptable[0];
+        const proxy = new URL('https://proxy-tf-all-ws.bilivideo.com');
+        proxy.searchParams.set('url', original);
+        expect(converted.href).toBe(proxy.href);
+        expect(converted.hostname).toBe('proxy-tf-all-ws.bilivideo.com');
+        expect(converted.tier).toBe(CandidateTier.Proxy);
+        expect(converted.p2p).toBe(false);
+        expect(converted.deadline).toBe(1728000000);
     });
 
     it('drops a mcdn upgcxcode URL whose signature already exists on every upgcxcode host', () => {

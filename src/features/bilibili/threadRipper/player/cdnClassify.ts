@@ -1,11 +1,12 @@
-// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit a31eea9 (src/core/player/cdn-classify.ts).
+// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit 6c71909 (src/core/player/cdn-classify.ts).
 //
-// Adaptation: `foxts/retrie` and `foxts/split-nth` come from the local `../vendor/foxts`.
+// Adaptation: `foxts/retrie` and `foxts/split-nth` come from the local `../vendor/foxts`; VidBoost's
+// delivery-region helpers (`HostRegion` / `hostRegion`) are kept alongside the upstream code.
 
 import { createRetrieKeywordFilter, split0th } from '../vendor/foxts';
 import type { ReadonlyURL } from '../interceptor/readonlyUrl';
 
-export const mirrorRegex = /^https?:\/\/(?:upos-\w+-(?!302)\w+|(?:upos|proxy)-tf-[^/]+)\.(?:bilivideo|akamaized)\.(?:com|net)\/upgcxcode/;
+export const mirrorRegex = /^https?:\/\/(?:upos-\w+-(?!302)[\w-]+|(?:upos|proxy)-tf-[^/]+)\.(?:bilivideo|akamaized)\.(?:com|net)\/upgcxcode/;
 /** `exp=<unix>` among the `~`-separated fields of Akamai's `hdnts` token */
 const AKAMAI_TOKEN_EXPIRY_RE = /(?:^|~)exp=(\d+)/;
 export const mCdnTfRegex = /^https?:\/\/(?:(?:\d{1,3}\.){3}\d{1,3}|[^/]+\.mcdn\.bilivideo\.(?:com|cn|net))(?::\d{1,5})?\/v\d\/resource/;
@@ -17,7 +18,9 @@ const knownP2pCdnDomainPattern = createRetrieKeywordFilter([
     'szbdyd.com',
     '.nexusedgeio.com',
     '.ahdohpiechei.com', // 七牛云 PCDN
-    '.edge.mountaintoys.cn', // bilibili PCDN edge delivery (postdates upstream's list)
+    '.mountaintoys.cn',
+    '.bvmlt.top',
+    'yirujs.com',
 
     'upos-sz-mirror14b.bilivideo.com' // mirror type, upgcxcode, but it has no valid SSL cert, its SSL cert is for PCDN (*.bilivideo.cn)
 ]);
@@ -57,11 +60,33 @@ export function hostRegion(hostname: string): HostRegion {
 }
 
 /**
- * Akamai matches `mirrorRegex`, but it does not accept upos signatures (403): an Akamai URL is
- * only valid with its own signature, it can never be the target of a host swap.
+ * Akamai matches `mirrorRegex`, but it does not accept upos signatures (403), and its own addresses
+ * carry an Akamai token on top: they are used as listed, and nothing is moved onto it.
  */
 export function isAkamaiHost(hostname: string): boolean {
     return hostname.endsWith('.akamaized.net');
+}
+
+/** Whether a response is a blocked redirect: an opaque manual redirect, or a followed redirect landing on a known P2P / PCDN domain */
+export function isP2PRedirect(response: Pick<Response, 'type' | 'status' | 'redirected' | 'url'>): boolean {
+    if (
+        response.type === 'opaqueredirect'
+        || response.status === 301
+        || response.status === 302
+        || response.status === 303
+        || response.status === 307
+        || response.status === 308
+    ) {
+        return true;
+    }
+    if (!response.redirected) {
+        return false;
+    }
+    try {
+        return isP2PCDNDomain(new URL(response.url).hostname);
+    } catch {
+        return false;
+    }
 }
 
 const knownNonVideoPattern = createRetrieKeywordFilter([
@@ -88,13 +113,18 @@ export function isKnownNonVideoUrl(url: string | ReadonlyURL): boolean {
  *   details in https://rec.danmuji.org/dev/cdn-info/ )
  * - `mcdn-upgcxcode`: P2P CDN serving an upgcxcode path (`*.mcdn.bilivideo.*`, HTTP 302 P2P CDN,
  *   mirror with `os=mcdn`): the path works on any upgcxcode host
- * - `mcdn-tf`: pure IP / mcdn CDN with its own `/v1/resource` path
+ * - `mcdn-tf`: pure IP / mcdn CDN with its own `/v1/resource` path, an upgcxcode one inside
+ *   included (`/v1/resource/upgcxcode/...`): it is signed for that host alone, every other host
+ *   answers 403
  * - `szbdyd`: deprecated PCDN, the real host is in `xy_usource`
  */
 export type CdnUrlClass = 'mirror' | 'bcache' | 'mcdn-upgcxcode' | 'mcdn-tf' | 'szbdyd' | 'unknown';
 
 export function classifyCdnUrl(url: ReadonlyURL): CdnUrlClass {
     const href = url.href;
+    if (mCdnTfRegex.test(href)) {
+        return 'mcdn-tf';
+    }
     if (href.includes('/upgcxcode/')) {
         if (mirrorRegex.test(href)) {
             // It is possible for a mirror type url to also be a p2p cdn:
@@ -107,9 +137,6 @@ export function classifyCdnUrl(url: ReadonlyURL): CdnUrlClass {
         }
         return isP2PCDNDomain(url.hostname) ? 'mcdn-upgcxcode' : 'bcache';
     }
-    if (mCdnTfRegex.test(href)) {
-        return 'mcdn-tf';
-    }
     if (href.includes('szbdyd.com')) {
         return 'szbdyd';
     }
@@ -117,24 +144,9 @@ export function classifyCdnUrl(url: ReadonlyURL): CdnUrlClass {
 }
 
 /**
- * Upos hosts accept any upos-signed address; Akamai only its own. Which host accepts which family
- * is learned, this only tells the families apart.
- */
-export type SignatureFamily = 'upos' | 'akam';
-
-/**
- * Akamai's addresses carry its token (`hdnts`) on top of an upos `upsig`: the token tells them
- * apart, `upsig` does not
- */
-export function signatureFamilyOf(url: ReadonlyURL): SignatureFamily {
-    const { searchParams } = url;
-    return searchParams.has('hdnts') || (!searchParams.has('upsig') && isAkamaiHost(url.hostname)) ? 'akam' : 'upos';
-}
-
-/**
  * When the signed address expires, in unix seconds; `0` if unknown. An Akamai address expires with
  * its token (`hdnts=exp=<unix>~…`) if that comes before `deadline`: a 403 after it is an expired
- * address, not Akamai refusing the signature family
+ * address
  */
 export function signatureDeadlineOf(url: ReadonlyURL): number {
     const deadline = unixSeconds(url.searchParams.get('deadline'));

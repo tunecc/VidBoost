@@ -1,4 +1,4 @@
-// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit a31eea9 (src/core/player/index.ts).
+// Ported from Make-Bilibili-Great-Than-Ever-Before (MIT, Copyright (c) 2024 Sukka), commit 6c71909 (src/core/player/index.ts).
 //
 // Adaptation: the userscript's `unsafeWindow` becomes the MAIN-world `window`; imports come from the
 // local `../logger`, `../types`, `../vendor/foxts` and `../interceptor/` modules.
@@ -16,18 +16,22 @@
  * any module runs, and modules reach it through `hook.player`.
  */
 
-import { FIFO, never } from '../vendor/foxts';
+import { never, noop } from '../vendor/foxts';
 import { logger } from '../logger';
+import { createStats } from '../stats';
+import type { StatsSnapshot, DiagnosticsSnapshot } from '../stats';
+import { getUrlFromRequest } from '../interceptor/getUrlFromRequest';
 import type { ReadonlyURL } from '../interceptor/readonlyUrl';
-import type { MakeBilibiliGreatThanEverBeforeHook, XhrResponder, XhrSendContext } from '../types';
-import { isKnownNonVideoUrl } from './cdnClassify';
+import type { FetchArgs, FetchResponder, FetchResponseSink, MakeBilibiliGreatThanEverBeforeHook, XhrResponder, XhrSendContext } from '../types';
+import { isAkamaiHost, isKnownNonVideoUrl, isP2PRedirect } from './cdnClassify';
 import { defaultCandidate, findCandidate, isCandidateUsable, mediaCandidates } from './candidates';
 import type { MediaCandidate } from './candidates';
 import * as hosts from './hostModel';
-import { initPlayinfoCapture } from './playinfo';
+import { MediaOutcome } from './hostModel';
+import { initPlayinfoCapture, refreshPlayinfo } from './playinfo';
 import { parseRangeHeader } from './range';
 import type { ByteRange } from './range';
-import { findFile, ingestPlayinfo, noteHost, toMediaAddress } from './registry';
+import { filesOf, findFile, ingestPlayinfo, noteHost, toMediaAddress } from './registry';
 import type { MediaAddress, MediaFile } from './registry';
 
 export interface MediaPolicyPhase {
@@ -40,8 +44,6 @@ export interface MediaPolicyPhase {
 /** A media XHR that could be answered with a synthetic response */
 export interface MediaXhrRequest {
     readonly ctx: XhrSendContext,
-    /** The URL the XHR was opened with */
-    readonly address: MediaAddress,
     /** The request's single bounded `Range`, `null` if it has none */
     readonly range: ByteRange | null,
     /** `null` if no playinfo listed it */
@@ -52,14 +54,25 @@ export interface MediaXhrRequest {
     readonly requested: MediaCandidate | null
 }
 
+export interface MediaFetchRequest {
+    readonly url: string,
+    /** The request's single bounded `Range`, always present for fetch media requests */
+    readonly range: ByteRange | null,
+    readonly file: MediaFile | null,
+    readonly candidates: readonly MediaCandidate[],
+    readonly requested: MediaCandidate | null,
+    readonly headers: ReadonlyArray<readonly [name: string, value: string]>,
+    readonly signal: AbortSignal | undefined
+}
+
 export interface MediaServePhase {
     readonly type: 'serve',
     readonly name: string,
     /** @returns a responder to take over the download, or `null` to leave it to the browser */
-    serve(this: void, request: MediaXhrRequest): XhrResponder | null
+    serve(this: void, request: MediaXhrRequest): XhrResponder | null,
+    /** Optional fetch media responder: streams ordered chunks as a synthetic 206 Response */
+    serveFetch?(this: void, request: MediaFetchRequest): FetchResponder | null
 }
-
-type PlayinfoListener = (playinfo: object, files: MediaFile[]) => void;
 
 /** no-p2p, once registered */
 let policy: MediaPolicyPhase | null = null;
@@ -68,9 +81,9 @@ let server: MediaServePhase | null = null;
 /** The bootstrap's hooks: the route hooks are installed with them once a policy registers */
 let bootstrapHook: MakeBilibiliGreatThanEverBeforeHook | null = null;
 let routeHooksInstalled = false;
-/** The last few, replayed to a late listener */
-const recentPlayinfos = new FIFO<[playinfo: object, files: MediaFile[]]>();
-const playinfoListeners = new Set<PlayinfoListener>();
+
+const MAX_REDIRECT_RETRIES = 4;
+const stats = createStats();
 
 /** What media modules get as `hook.player` */
 export const player = {
@@ -78,39 +91,73 @@ export const player = {
     hosts,
     /** Every acceptable URL of a file, for requests of its own (the warm-up) */
     candidates: acceptableCandidates,
-    registerPhase,
-    onPlayinfo
+    /** A candidate not about to expire, on a host not known to lack the file or to refuse it */
+    isCandidateUsable,
+    /** Every representation of a video, as its newest playinfo listed them */
+    filesOf,
+    /** Cumulative scheduler/transfer counters */
+    stats,
+    getStats(): StatsSnapshot {
+        return stats.snapshot();
+    },
+    /** Stats plus the recent sanitized diagnostic event ring */
+    getDiagnostics(): DiagnosticsSnapshot {
+        return stats.diagnostics();
+    },
+    /** Refresh signed addresses for a video using its captured playurl source */
+    refreshPlayinfo(videoKey: string): Promise<boolean> {
+        return refreshPlayinfo(videoKey);
+    },
+    registerPhase
 };
 
 /** Started once by the bootstrap, before any module runs */
 export function initPlayerInterceptor(hook: MakeBilibiliGreatThanEverBeforeHook) {
     bootstrapHook = hook;
 
-    initPlayinfoCapture(hook, (json, meta) => {
-        const files = ingestPlayinfo(json, meta);
-        if (!files) {
-            return;
+    initPlayinfoCapture(hook, ingestPlayinfo, stats);
+
+    hook.onBeforeFetch((fetchArgs) => {
+        if (server === null || typeof server.serveFetch !== 'function') {
+            return fetchArgs;
         }
-        recentPlayinfos.enqueue([json, files]);
-        if (recentPlayinfos.size > 3) {
-            recentPlayinfos.dequeue();
+        const request = toMediaFetchRequest(fetchArgs);
+        if (request === null) {
+            return fetchArgs;
         }
-        for (const cb of playinfoListeners) {
-            notify(cb, json, files);
+        try {
+            const responder = server.serveFetch(request);
+            if (responder !== null) {
+                return runFetchResponder(responder, request);
+            }
+        } catch (e) {
+            logger.error(`[player-interceptor] serveFetch phase "${server.name}" failed`, e, { host: safeHostOf(request.url) });
         }
+        return fetchArgs;
     });
 
     hook.onXhrSend((ctx) => {
-        if (server === null) {
+        if (server === null && policy === null) {
             return null;
         }
         const request = toMediaXhrRequest(ctx);
-        try {
-            return request && server.serve(request);
-        } catch (e) {
-            logger.error(`[player-interceptor] serve phase "${server.name}" failed`, e, { url: ctx.url });
+        if (request === null) {
             return null;
         }
+        if (server !== null) {
+            try {
+                const responder = server.serve(request);
+                if (responder !== null) {
+                    return responder;
+                }
+            } catch (e) {
+                logger.error(`[player-interceptor] serve phase "${server.name}" failed`, e, { url: stripQuery(ctx.url) });
+            }
+        }
+        if (policy !== null && request.requested !== null) {
+            return serveDirect(request, request.requested, hook.nativeFetch);
+        }
+        return null;
     });
 }
 
@@ -124,26 +171,10 @@ function registerPhase(phase: MediaPolicyPhase | MediaServePhase) {
     logger.info(`[player-interceptor] ${phase.type} phase "${phase.name}" registered`);
 }
 
-/** Also replays the last few playinfos */
-function onPlayinfo(cb: PlayinfoListener) {
-    playinfoListeners.add(cb);
-    for (const [playinfo, files] of recentPlayinfos) {
-        notify(cb, playinfo, files);
-    }
-}
-
 /** Every acceptable URL of a file, for a request (`requested`) or for its own */
 function acceptableCandidates(file: MediaFile | null, requested: MediaAddress | null = null) {
     const candidates = mediaCandidates(requested, file);
     return policy === null ? candidates : policy.filter(candidates);
-}
-
-function notify(cb: PlayinfoListener, playinfo: object, files: MediaFile[]) {
-    try {
-        cb(playinfo, files);
-    } catch (e) {
-        logger.error('Failed to notify playinfo', e);
-    }
 }
 
 /**
@@ -173,7 +204,7 @@ function route(url: string | ReadonlyURL, via: string): string | null {
         && !hosts.isCoolingDown(requested.hostname, now);
     const chosen = keep ? requested : (defaultCandidate(candidates, file, now) ?? requested);
     if (chosen === null) {
-        logger.warn('[player-interceptor] no acceptable URL for a media request, left as is', { via, url: href });
+        logger.warn('[player-interceptor] no acceptable URL for a media request, left as is', { via, url: stripQuery(href) });
         return null;
     }
     return chosen.href === href ? null : chosen.href;
@@ -194,7 +225,7 @@ function installRouteHooks(hook: MakeBilibiliGreatThanEverBeforeHook) {
         try {
             xhrOpenArgs[1] = route(xhrUrl, 'XMLHttpRequest.prototype.open') ?? xhrUrl;
         } catch (e) {
-            logger.error('Failed to replace P2P for XMLHttpRequest.prototype.open', e, { xhrUrl });
+            logger.error('Failed to replace P2P for XMLHttpRequest.prototype.open', e, { url: stripQuery(xhrUrl) });
         }
 
         return xhrOpenArgs;
@@ -220,12 +251,86 @@ function installRouteHooks(hook: MakeBilibiliGreatThanEverBeforeHook) {
         return fetchArgs;
     });
 
+    hook.onResponse(async (response, fetchArgs, $fetch) => {
+        if (!response.redirected) {
+            return response;
+        }
+
+        const inputUrl = getUrlFromRequest(fetchArgs[0]);
+        if (!inputUrl || isKnownNonVideoUrl(inputUrl)) {
+            return response;
+        }
+
+        let address: MediaAddress;
+        try {
+            const href = inputUrl.startsWith('//') ? 'https:' + inputUrl : inputUrl;
+            address = toMediaAddress(new URL(href));
+        } catch {
+            return response;
+        }
+
+        const file = findFile(address);
+        if (file === null && address.class === 'unknown') {
+            return response;
+        }
+
+        let currentResponse = response;
+        let currentAddress: Pick<MediaAddress, 'hostname' | 'href'> = address;
+        const tried = new Set<string>([address.hostname]);
+        let candidates: readonly MediaCandidate[] | null = null;
+
+        for (let attempt = 0; attempt < MAX_REDIRECT_RETRIES; attempt++) {
+            if (!isP2PRedirect(currentResponse)) {
+                return currentResponse;
+            }
+
+            currentResponse.body?.cancel().catch(noop);
+            if (file !== null) {
+                hosts.recordOutcome(currentAddress, file, MediaOutcome.Redirect, performance.now(), false);
+            }
+            logger.warn('[player-interceptor] P2P redirect detected in fetch, retrying on another host', {
+                from: currentAddress.hostname,
+                to: stripQuery(currentResponse.url)
+            });
+
+            candidates ??= acceptableCandidates(file, address);
+            const next = defaultCandidate(
+                candidates.filter(candidate => !tried.has(candidate.hostname)),
+                file,
+                performance.now()
+            );
+            if (next === null) {
+                break;
+            }
+
+            tried.add(next.hostname);
+            currentAddress = next;
+            const input = fetchArgs[0];
+            const nextInput: RequestInfo | URL = (typeof input === 'string' || 'href' in input)
+                ? next.href
+                : new Request(next.href, input);
+            // eslint-disable-next-line no-await-in-loop -- sequential redirect fallback
+            currentResponse = await $fetch(nextInput, fetchArgs[1]);
+        }
+
+        if (isP2PRedirect(currentResponse)) {
+            currentResponse.body?.cancel().catch(noop);
+            if (file !== null) {
+                hosts.recordOutcome(currentAddress, file, MediaOutcome.Redirect, performance.now(), false);
+            }
+            throw new window.TypeError('Failed to fetch');
+        }
+
+        return currentResponse;
+    });
+
     // Patch new Native Player
     (function (HTMLMediaElementPrototypeSrcDescriptor) {
         Object.defineProperty(window.HTMLMediaElement.prototype, 'src', {
             ...HTMLMediaElementPrototypeSrcDescriptor,
             set(value: string) {
                 if (typeof value !== 'string') {
+                    // eslint-disable-next-line sukka/unicorn/no-useless-coercion -- fuck typescript-eslint about never
                     value = String(value);
                 }
 
@@ -236,7 +341,7 @@ function installRouteHooks(hook: MakeBilibiliGreatThanEverBeforeHook) {
                     try {
                         value = route(value, 'HTMLMediaElement.prototype.src') ?? value;
                     } catch (e) {
-                        logger.error('Failed to handle HTMLMediaElement.prototype.src setter', e, { value });
+                        logger.error('Failed to handle HTMLMediaElement.prototype.src setter', e, { url: stripQuery(value) });
                     }
                 }
 
@@ -293,6 +398,295 @@ function toMediaXhrRequest(ctx: XhrSendContext): MediaXhrRequest | null {
         return null;
     }
     const file = findFile(address);
-    const candidates = file === null ? [] : acceptableCandidates(file, address);
-    return { ctx, address, range, file, candidates, requested: findCandidate(candidates, address) };
+    if (file === null && address.class === 'unknown') {
+        return null;
+    }
+    const candidates = acceptableCandidates(file, address);
+    return { ctx, range, file, candidates, requested: findCandidate(candidates, address) };
+}
+
+/**
+ * Only plain GETs of media files with a single bounded Range can be answered over fetch: no body,
+ * no included credentials, and at most Range/Accept headers.
+ */
+function toMediaFetchRequest(fetchArgs: FetchArgs): MediaFetchRequest | null {
+    const input = fetchArgs[0];
+    const init = fetchArgs[1];
+    const request = (typeof input === 'object' && input !== null && 'url' in input && 'method' in input)
+        ? input as Request
+        : null;
+    const rawUrl = typeof input === 'string'
+        ? input
+        : (input instanceof URL ? input.href : input.url);
+    if (typeof input === 'string' && !/^https?:\/\//i.test(input)) return null;
+    let url: string;
+    try {
+        url = new URL(rawUrl, window.location.href).href;
+    } catch {
+        return null;
+    }
+    const method = String(init?.method ?? request?.method ?? 'GET').toUpperCase();
+    if (method !== 'GET') return null;
+    if (init?.body != null || request?.body != null) return null;
+    const credentials = init?.credentials ?? request?.credentials ?? 'same-origin';
+    if (credentials === 'include') return null;
+    if ((!url.startsWith('https:') && !url.startsWith('http:')) || isKnownNonVideoUrl(url)) return null;
+
+    const headers = new Headers();
+    if (request !== null) {
+        request.headers.forEach((value, name) => headers.set(name, value));
+    }
+    if (init?.headers !== undefined) {
+        new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+    }
+    let range: ByteRange | null = null;
+    for (const [name, value] of headers) {
+        if (name === 'range') {
+            if (range !== null) return null;
+            range = parseRangeHeader(value);
+            if (range === null) return null;
+        } else if (name !== 'accept') {
+            return null;
+        }
+    }
+    if (range === null) return null;
+
+    let address: MediaAddress;
+    try {
+        address = toMediaAddress(new URL(url));
+    } catch {
+        return null;
+    }
+    const file = findFile(address);
+    if (file === null && address.class === 'unknown') return null;
+    const candidates = acceptableCandidates(file, address);
+    return {
+        url,
+        range,
+        file,
+        candidates,
+        requested: findCandidate(candidates, address),
+        headers: Array.from(headers.entries()),
+        signal: init?.signal ?? request?.signal ?? undefined
+    };
+}
+
+function safeHostOf(url: string): string {
+    try {
+        return new URL(url).hostname;
+    } catch {
+        return 'invalid-url';
+    }
+}
+
+/** Log-safe URL: never include signed query strings or fragments. */
+function stripQuery(url: string | URL): string {
+    const raw = typeof url === 'string' ? url : url.href;
+    const cut = raw.search(/[?#]/);
+    return cut === -1 ? raw : raw.slice(0, cut);
+}
+
+function runFetchResponder(responder: FetchResponder, request: MediaFetchRequest): Promise<Response> {
+    return new Promise<Response>((resolve, reject) => {
+        let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+        let resolved = false;
+        let ended = false;
+        const abort = new AbortController();
+        const onAbort = () => {
+            if (!abort.signal.aborted) abort.abort(request.signal?.reason);
+        };
+        if (request.signal !== undefined) {
+            if (request.signal.aborted) abort.abort(request.signal.reason);
+            else request.signal.addEventListener('abort', onAbort, { once: true });
+        }
+        const cleanup = () => {
+            request.signal?.removeEventListener('abort', onAbort);
+        };
+        const StreamCtor = (window as unknown as { ReadableStream?: typeof ReadableStream }).ReadableStream ?? ReadableStream;
+        const stream = new StreamCtor<Uint8Array>({
+            start(next) {
+                controller = next;
+            },
+            cancel() {
+                if (!abort.signal.aborted) abort.abort(new window.DOMException('fetch response cancelled', 'AbortError'));
+                cleanup();
+            }
+        });
+        const sink: FetchResponseSink = {
+            signal: abort.signal,
+            headersReceived(status, headers, statusText = '') {
+                if (resolved || ended) return;
+                resolved = true;
+                resolve(new window.Response(stream, {
+                    status,
+                    statusText,
+                    headers: headers.map(([name, value]) => [name, value] as [string, string])
+                }));
+            },
+            chunk(bytes) {
+                if (ended) return;
+                try {
+                    controller?.enqueue(bytes);
+                } catch {
+                    // Stream already closed or cancelled.
+                }
+            },
+            done() {
+                if (ended) return;
+                ended = true;
+                cleanup();
+                try {
+                    controller?.close();
+                } catch {
+                    // Stream already closed.
+                }
+            },
+            error() {
+                if (ended) return;
+                ended = true;
+                cleanup();
+                if (!resolved) {
+                    resolved = true;
+                    reject(new window.TypeError('Failed to fetch'));
+                } else {
+                    try {
+                        controller?.error(new window.TypeError('Failed to fetch'));
+                    } catch {
+                        // Stream already errored.
+                    }
+                }
+            }
+        };
+        if (abort.signal.aborted) {
+            sink.error();
+            return;
+        }
+        try {
+            responder(sink);
+        } catch (e) {
+            logger.error('[player-interceptor] fetch responder failed', e, { url: stripQuery(request.url) });
+            sink.error();
+        }
+    });
+}
+
+/**
+ * Default synthetic XHR responder when a policy phase is active and no serve phase took over:
+ * fetches the requested media URL over `nativeFetch`, transparently retrying on another candidate
+ * if a host redirects to a P2P / PCDN domain before exposing headers to the player.
+ */
+function serveDirect(request: MediaXhrRequest, initial: MediaCandidate, nativeFetch: typeof fetch): XhrResponder {
+    return (sink) => {
+        void (async () => {
+            const headers = new Headers();
+            for (let i = 0, len = request.ctx.headers.length; i < len; i++) {
+                const [name, value] = request.ctx.headers[i];
+                headers.append(name, value);
+            }
+
+            const tried = new Set<string>();
+            let current: MediaCandidate | null = initial;
+            let response: Response | null = null;
+
+            for (let attempt = 0; current !== null && attempt <= MAX_REDIRECT_RETRIES; attempt++) {
+                if (!sink.inFlight) {
+                    return;
+                }
+                tried.add(current.hostname);
+                let res: Response;
+                try {
+                    // eslint-disable-next-line no-await-in-loop -- sequential redirect fallback
+                    res = await nativeFetch(current.href, {
+                        method: 'GET',
+                        headers,
+                        mode: 'cors',
+                        credentials: 'same-origin',
+                        cache: 'default',
+                        redirect: isAkamaiHost(current.hostname) ? 'follow' : 'manual',
+                        referrerPolicy: 'strict-origin-when-cross-origin',
+                        signal: sink.signal
+                    });
+                } catch {
+                    sink.error();
+                    return;
+                }
+
+                if (!isP2PRedirect(res)) {
+                    response = res;
+                    break;
+                }
+
+                res.body?.cancel().catch(noop);
+                if (request.file !== null) {
+                    hosts.recordOutcome(current, request.file, MediaOutcome.Redirect, performance.now(), false);
+                }
+                logger.warn('[player-interceptor] P2P redirect detected in XHR, retrying on another host', {
+                    from: current.hostname,
+                    to: res.type === 'opaqueredirect' ? 'opaqueredirect' : stripQuery(res.url)
+                });
+                current = defaultCandidate(
+                    request.candidates.filter(candidate => !tried.has(candidate.hostname)),
+                    request.file,
+                    performance.now()
+                );
+            }
+
+            if (response === null) {
+                sink.error();
+                return;
+            }
+
+            const responseHeaders: Array<[string, string]> = [];
+            response.headers.forEach((value, name) => {
+                responseHeaders.push([name, value]);
+            });
+            sink.headersReceived(response.status, responseHeaders, response.statusText);
+            if (!sink.inFlight) {
+                response.body?.cancel().catch(noop);
+                return;
+            }
+
+            if (!response.body) {
+                sink.done(new window.ArrayBuffer(0));
+                return;
+            }
+
+            const rawLength = response.headers.get('content-length');
+            const parsedLength = rawLength !== null && rawLength.trim() !== '' ? Number(rawLength) : Number.NaN;
+            const knownTotal = Number.isSafeInteger(parsedLength) && parsedLength >= 0 ? parsedLength : null;
+            const chunks: Uint8Array[] = [];
+            let loaded = 0;
+            const reader = response.body.getReader();
+            try {
+                for (;;) {
+                    // eslint-disable-next-line no-await-in-loop -- stream reading
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        break;
+                    }
+                    chunks.push(value);
+                    loaded += value.byteLength;
+                    sink.progress(loaded, knownTotal === null ? loaded : Math.max(knownTotal, loaded));
+                }
+            } catch {
+                sink.error();
+                return;
+            } finally {
+                reader.releaseLock();
+            }
+
+            if (sink.ended) {
+                return;
+            }
+
+            const buffer = new window.ArrayBuffer(loaded);
+            const bytes = new window.Uint8Array(buffer);
+            let offset = 0;
+            for (let i = 0, len = chunks.length; i < len; i++) {
+                bytes.set(chunks[i], offset);
+                offset += chunks[i].byteLength;
+            }
+            sink.done(buffer);
+        })();
+    };
 }

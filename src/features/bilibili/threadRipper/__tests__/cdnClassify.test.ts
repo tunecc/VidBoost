@@ -6,18 +6,30 @@ import {
     isKnownNonVideoUrl,
     isMirrorHost,
     isP2PCDNDomain,
-    signatureDeadlineOf,
-    signatureFamilyOf
+    isP2PRedirect,
+    signatureDeadlineOf
 } from '../player/cdnClassify';
 
 function classify(url: string) {
     return classifyCdnUrl(new URL(url));
 }
 
+function responseOf(overrides: Partial<Pick<Response, 'type' | 'status' | 'redirected' | 'url'>>) {
+    return {
+        type: 'basic',
+        status: 200,
+        redirected: false,
+        url: '',
+        ...overrides
+    } as Pick<Response, 'type' | 'status' | 'redirected' | 'url'>;
+}
+
 describe('threadRipper CDN classification', () => {
     it('classifies upos mirrors with an upgcxcode path as mirror', () => {
         expect(classify('https://upos-sz-mirrorali.bilivideo.com/upgcxcode/21/07/268854021/Bd1/Bd1-1-30080.m4s?e=ig&uipk=5&upsig=abc&deadline=1728000000')).toBe('mirror');
         expect(classify('https://upos-sz-mirror0814.bilivideo.com/upgcxcode/21/07/268854021/Bd1/Bd1-1-30080.m4s?upsig=abc')).toBe('mirror');
+        // hyphenated mirror host names are accepted (upstream mirrorRegex)
+        expect(isMirrorHost('upos-sz-mirror-cu-01.bilivideo.com')).toBe(true);
         expect(isMirrorHost('upos-sz-mirrorali.bilivideo.com')).toBe(true);
         expect(isMirrorHost('cn-sccd-cu-01-01.bilivideo.com')).toBe(false);
     });
@@ -27,12 +39,12 @@ describe('threadRipper CDN classification', () => {
         expect(classify('https://ct-xymirrorkodo01.bilivideo.com/upgcxcode/21/07/268854021/Bd1/Bd1-1-30080.m4s?upsig=abc')).toBe('bcache');
     });
 
-    it('treats mountaintoys PCDN edges as P2P hosts (upstream predates this delivery form)', () => {
-        // bilibili now serves P2P delivery from *.edge.mountaintoys.cn; upstream's P2P domain
-        // list predates it, so these edges were misclassified as plain bcache and no-p2p
-        // passed their traffic straight through.
+    it('treats mountaintoys, bvmlt and yirujs PCDN hosts as P2P hosts', () => {
         expect(isP2PCDNDomain('29e749o.edge.mountaintoys.cn')).toBe(true);
         expect(isP2PCDNDomain('b-baaa93cg2y85fbm6d2wwavz6ydx6f.edge.mountaintoys.cn')).toBe(true);
+        expect(isP2PCDNDomain('foo.mountaintoys.cn')).toBe(true);
+        expect(isP2PCDNDomain('x.bvmlt.top')).toBe(true);
+        expect(isP2PCDNDomain('x.yirujs.com')).toBe(true);
         expect(isP2PCDNDomain('upos-sz-mirrorali.bilivideo.com')).toBe(false);
         expect(classify('https://29e749o.edge.mountaintoys.cn/upgcxcode/99/91/137649199/137649199_da2-1-100026.m4s?upsig=abc&os=mcdn'))
             .toBe('mcdn-upgcxcode');
@@ -51,6 +63,8 @@ describe('threadRipper CDN classification', () => {
     it('classifies pure-IP and mcdn hosts with their own resource path as mcdn-tf', () => {
         expect(classify('https://113.194.35.225:4483/v1/resource?os=112&upsig=abc')).toBe('mcdn-tf');
         expect(classify('https://xxx.mcdn.bilivideo.com:4483/v1/resource?os=112&upsig=abc')).toBe('mcdn-tf');
+        // a wrapped /upgcxcode/ path is signed for its own host: mcdn-tf is checked first
+        expect(classify('https://xy220x202x9x135xy.mcdn.bilivideo.cn:8082/v1/resource/upgcxcode/21/07/268854021/Bd1/Bd1-1-30080.m4s?upsig=abc&os=mcdn')).toBe('mcdn-tf');
         expect(classify('https://113.194.35.225:4483/upgcxcode/21/07/268854021/Bd1/Bd1-1-30080.m4s?upsig=abc')).toBe('bcache');
     });
 
@@ -59,21 +73,19 @@ describe('threadRipper CDN classification', () => {
         expect(isP2PCDNDomain('xy233xy60.szbdyd.com')).toBe(true);
     });
 
-    it('classifies the Akamai mirror family as mirror with an akam signature', () => {
+    it('classifies the Akamai mirror family as mirror and reads its token expiry', () => {
         const url = new URL('https://upos-hz-mirrorakam.akamaized.net/upgcxcode/21/07/268854021/Bd1/Bd1-1-30080.m4s?hdnts=exp=9999999999~acl=/upgcxcode/*~hmac=abc&deadline=1728000000&upsig=abc');
         expect(classifyCdnUrl(url)).toBe('mirror');
         expect(isAkamaiHost(url.hostname)).toBe(true);
         expect(isMirrorHost(url.hostname)).toBe(true);
-        expect(signatureFamilyOf(url)).toBe('akam');
         // the token expiry is the deadline, if it comes before the `deadline` parameter
         expect(signatureDeadlineOf(url)).toBe(1728000000);
         const laterDeadline = new URL('https://upos-hz-mirrorakam.akamaized.net/upgcxcode/21/07/268854021/Bd1/Bd1-1-30080.m4s?hdnts=exp=9999999999~acl=/upgcxcode/*~hmac=abc&deadline=1999999999&upsig=abc');
         expect(signatureDeadlineOf(laterDeadline)).toBe(1999999999);
     });
 
-    it('treats upos signatures as the upos family and unknown hosts as unknown', () => {
+    it('reads the deadline of an ordinary signed address and classifies unknown hosts as unknown', () => {
         const url = new URL('https://upos-sz-mirrorali.bilivideo.com/upgcxcode/21/07/268854021/Bd1/Bd1-1-30080.m4s?upsig=abc&deadline=1728000000');
-        expect(signatureFamilyOf(url)).toBe('upos');
         expect(signatureDeadlineOf(url)).toBe(1728000000);
         expect(signatureDeadlineOf(new URL('https://upos-sz-mirrorali.bilivideo.com/upgcxcode/21/07/268854021/Bd1/Bd1-1-30080.m4s'))).toBe(0);
 
@@ -91,6 +103,49 @@ describe('threadRipper CDN classification', () => {
     });
 });
 
+describe('isP2PRedirect', () => {
+    it('treats an opaque manual redirect as a P2P redirect', () => {
+        expect(isP2PRedirect(responseOf({ type: 'opaqueredirect', status: 0 }))).toBe(true);
+    });
+
+    it('treats 301/302/303/307/308 responses as P2P redirects', () => {
+        for (const status of [301, 302, 303, 307, 308]) {
+            expect(isP2PRedirect(responseOf({ status })), String(status)).toBe(true);
+        }
+    });
+
+    it('treats a followed redirect landing on a P2P domain as a P2P redirect', () => {
+        expect(isP2PRedirect(responseOf({
+            redirected: true,
+            url: 'https://29e749o.edge.mountaintoys.cn/v1/resource?x=1'
+        }))).toBe(true);
+        expect(isP2PRedirect(responseOf({
+            redirected: true,
+            url: 'https://x.mcdn.bilivideo.com:4483/upgcxcode/a.m4s'
+        }))).toBe(true);
+        expect(isP2PRedirect(responseOf({
+            redirected: true,
+            url: 'not a url'
+        }))).toBe(false);
+    });
+
+    it('does not treat ordinary responses or non-P2P redirects as P2P redirects', () => {
+        expect(isP2PRedirect(responseOf({ status: 206 }))).toBe(false);
+        expect(isP2PRedirect(responseOf({ status: 200 }))).toBe(false);
+        expect(isP2PRedirect(responseOf({
+            status: 200,
+            redirected: true,
+            url: 'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/a.m4s'
+        }))).toBe(false);
+        // a P2P URL that was not redirected to is not a redirect
+        expect(isP2PRedirect(responseOf({
+            status: 200,
+            redirected: false,
+            url: 'https://29e749o.edge.mountaintoys.cn/v1/resource?x=1'
+        }))).toBe(false);
+    });
+});
+
 describe('hostRegion', () => {
     it('classifies delivery regions per the upstream BTR convention (Hong Kong = overseas)', () => {
         expect(hostRegion('upos-sz-mirrorali.bilivideo.com')).toBe('mainland');
@@ -103,6 +158,8 @@ describe('hostRegion', () => {
         expect(hostRegion('upos-sz-mirroraliov.bilivideo.com')).toBe('overseas');
         expect(hostRegion('cn-hk-eq-01-01.bilivideo.com')).toBe('overseas');
         expect(hostRegion('cn-hk-eq-01-03.bilivideo.com')).toBe('overseas');
+        expect(hostRegion('cn-hk-eq-01-09.bilivideo.com')).toBe('overseas');
+        expect(hostRegion('cn-hk-eq-01-13.bilivideo.com')).toBe('overseas');
         expect(hostRegion('upos-hz-mirrorakam.akamaized.net')).toBe('overseas');
     });
 });

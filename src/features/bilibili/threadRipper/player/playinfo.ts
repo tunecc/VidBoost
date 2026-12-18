@@ -9,6 +9,8 @@ import type { MakeBilibiliGreatThanEverBeforeHook } from '../types';
 import { getUrlFromRequest } from '../interceptor/getUrlFromRequest';
 import { isObject } from '../interceptor/isObject';
 import type { ReadonlyURL } from '../interceptor/readonlyUrl';
+import { playinfoSourceOf } from './registry';
+import type { Stats } from '../stats';
 
 declare global {
     interface Window {
@@ -35,9 +37,22 @@ function onDOMContentLoaded(callback: () => void) {
  * Catch every playinfo the page receives: the one embedded in the page (`window.__playinfo__`),
  * and every playurl API response over XHR or fetch.
  */
+type IngestPlayinfo = (json: object, meta: string, sourceUrl?: string) => void;
+
+const REFRESH_SUCCESS_COOLDOWN_MS = 60 * 1000;
+const REFRESH_FAILURE_BACKOFF_MS = 30 * 1000;
+
+let refreshImpl: ((videoKey: string) => Promise<boolean>) | null = null;
+
+/** Ask the playinfo module to re-fetch signed addresses for a video, when it knows a source URL */
+export function refreshPlayinfo(videoKey: string): Promise<boolean> {
+    return refreshImpl ? refreshImpl(videoKey) : Promise.resolve(false);
+}
+
 export function initPlayinfoCapture(
-    { onXhrResponse, onResponse }: Pick<MakeBilibiliGreatThanEverBeforeHook, 'onXhrResponse' | 'onResponse'>,
-    ingest: (json: object, meta: string) => void
+    { onXhrResponse, onResponse, nativeFetch }: Pick<MakeBilibiliGreatThanEverBeforeHook, 'onXhrResponse' | 'onResponse' | 'nativeFetch'>,
+    ingest: IngestPlayinfo,
+    stats?: Stats
 ) {
     let current: unknown = window.__playinfo__;
     let lastIngested: unknown = null;
@@ -50,6 +65,42 @@ export function initPlayinfoCapture(
     };
 
     ingestEmbedded(current, 'window.__playinfo__');
+
+    const inflight = new Map<string, Promise<boolean>>();
+    const nextAllowedAt = new Map<string, number>();
+    refreshImpl = (videoKey: string) => {
+        const source = playinfoSourceOf(videoKey);
+        if (source === null) return Promise.resolve(false);
+        const existing = inflight.get(videoKey);
+        if (existing !== undefined) return existing;
+        if ((nextAllowedAt.get(videoKey) ?? 0) > Date.now()) return Promise.resolve(false);
+        const task = (async () => {
+            stats?.refreshAttempt();
+            try {
+                const response = await nativeFetch(source, {
+                    method: 'GET',
+                    credentials: 'include',
+                    cache: 'no-store'
+                });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const json: unknown = await response.json();
+                if (!isObject(json)) throw new Error('playinfo refresh returned a non-object JSON');
+                ingest(json, 'playurl refresh API', source);
+                nextAllowedAt.set(videoKey, Date.now() + REFRESH_SUCCESS_COOLDOWN_MS);
+                stats?.refreshResult(true);
+                return true;
+            } catch (e) {
+                logger.warn('Failed to refresh playinfo', e, { videoKey });
+                nextAllowedAt.set(videoKey, Date.now() + REFRESH_FAILURE_BACKOFF_MS);
+                stats?.refreshResult(false);
+                return false;
+            } finally {
+                inflight.delete(videoKey);
+            }
+        })();
+        inflight.set(videoKey, task);
+        return task;
+    };
 
     // The page assigns `window.__playinfo__` in an inline script, before the player loads:
     // trap the assignment instead of polling for it
@@ -78,18 +129,19 @@ export function initPlayinfoCapture(
         if (!isPlayurlApi(url)) {
             return response;
         }
+        const source = url.toString();
         if (typeof response === 'string') {
             try {
                 const json: unknown = JSON.parse(response);
                 if (isObject(json)) {
-                    ingest(json, 'playurl XHR API');
+                    ingest(json, 'playurl XHR API', source);
                 }
             } catch (e) {
                 logger.error('Failed to parse playinfo XHR API JSON', e, { response });
             }
         } else if (isObject(response)) {
             // responseType: 'json'
-            ingest(response, 'playurl XHR API (json)');
+            ingest(response, 'playurl XHR API (json)', source);
         }
         return response;
     });
@@ -97,12 +149,13 @@ export function initPlayinfoCapture(
     onResponse((response, fetchArgs) => {
         const url = response.url || getUrlFromRequest(fetchArgs[0]);
         if (url && isPlayurlApi(url)) {
+            const source = url.toString();
             response
                 .clone()
                 .json()
                 .then((json: unknown) => {
                     if (isObject(json)) {
-                        ingest(json, 'playurl fetch API');
+                        ingest(json, 'playurl fetch API', source);
                     }
                 })
                 .catch((e: unknown) => logger.error('Failed to parse playinfo fetch API JSON', e, { url }));
